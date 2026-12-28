@@ -1,0 +1,2487 @@
+/***********************************************************************************
+Description: Overlayed in-game menu with glowing neon typography.
+Supports Private Session, Public Session, and Options (Player Name, Vehicle, Vehicle Color
+with multiplayer color-locking so no two players in a match share the same color).
+***********************************************************************************/
+
+import {
+	DIK_DOWN,
+	DIK_LEFT,
+	DIK_RETURN,
+	DIK_RIGHT,
+	DIK_SPACE,
+	DIK_UP,
+	Keyboard
+} from './input.js';
+import { soundFX } from './soundFX.js';
+import {
+	DEFAULT_MUSIC_STEP,
+	DEFAULT_MUSIC_TRACK,
+	MUSIC_VOLUME_CAP,
+	MUSIC_VOLUME_STEPS,
+	STORAGE_KEY_MUSIC_TRACK,
+	STORAGE_KEY_MUSIC_VOL,
+	getMusicTrack,
+	setMusicTrack,
+	setMusicVolume,
+	type MusicTrackId
+} from './music.js';
+import {
+	isBloomEnabled,
+	isReflectionsEnabled,
+	setBloom,
+	setReflections
+} from './renderer.js';
+import {
+	type VehicleSpeedTier,
+	getVehicleSpeedTier
+} from '../shared/gridDefs.js';
+import { edition } from './edition.js';
+import { getOrCreateClientId } from './networkClient.js';
+import { getPlayerTag } from '../shared/playerTag.js';
+import { type PlayStyleWire } from '../shared/protocol.js';
+export type { VehicleSpeedTier, PlayStyleWire };
+
+export interface ColorOption {
+	name: string;
+	hex: number;
+	css: string;
+}
+
+export const VEHICLE_COLORS: ColorOption[] = [
+	{ name: 'RED', hex: 0xff1a1a, css: '#ff1a1a' },
+	{ name: 'BLUE', hex: 0x0070e0, css: '#0070e0' },
+	{ name: 'YELLOW', hex: 0xffea00, css: '#ffea00' },
+	{ name: 'PINK', hex: 0xff2a9d, css: '#ff2a9d' },
+	{ name: 'GREEN', hex: 0x00cc36, css: '#00cc36' }
+];
+
+export const DEFAULT_VEHICLE = 'PROTOTYPE';
+export const VEHICLE_OPTIONS: string[] = ['PROTOTYPE', 'INTERCEPTOR', 'HYPERDRONE', 'HOLOCYCLE', 'SPECTRUM', 'NONE'];
+export const VECTOR_VEHICLE_OPTIONS: string[] = ['PROTOTYPE', 'INTERCEPTOR', 'HYPERDRONE', 'HOLOCYCLE', 'SPECTRUM', 'NONE'];
+
+export type SessionMode = 'private' | 'public';
+
+export interface GameMenuCallbacks {
+	onStartSession?: (mode: SessionMode) => void;
+	onNewGame?: () => void;
+	onStartPrivate?: () => void;
+	onJoinPublic?: () => void;
+	onLeaveSession?: () => void;
+	onAddVector?: (config?: {
+		name?: string;
+		vehicle?: string;
+		color?: number;
+	}) => void;
+	onRemoveVector?: () => void;
+	onToggleSpectate?: () => void;
+	onOptionsOpen?: () => void;
+	onOptionsClose?: () => void;
+	onGraphicsAudioOpen?: () => void;
+	onGraphicsAudioClose?: () => void;
+	onLeaderboardOpen?: () => void;
+	onLeaderboardClose?: () => void;
+	onControlsOpen?: () => void;
+	onControlsClose?: () => void;
+	onColorSelect?: (colorHex: number) => void;
+	onNameChange?: (name: string) => void;
+	onVehicleSelect?: (vehicle: string) => void;
+	onPlayStyleSelect?: (playStyle: PlayStyleMode) => void;
+	onMusicTrackSelect?: (track: MusicTrackId) => void;
+	onEngineSoundToggle?: (enabled: boolean) => void;
+	onOpen?: () => void;
+	onClose?: () => void;
+}
+
+export type PlayStyleMode = 'GUARDIAN' | 'AUTO JUMP' | 'MANUAL';
+
+export type MenuViewMode =
+	| 'MAIN'
+	| 'OPTIONS'
+	| 'ADD_VECTOR'
+	| 'CONTROLS'
+	| 'GRAPHICS_AUDIO'
+	| 'LEADERBOARD'
+	| 'PRIVATE_VECTORING'
+	| 'PUBLIC_VECTORING';
+
+export type MainMenuActionId =
+	| 'enter_grid'
+	| 'end_session'
+	| 'add_cpu'
+	| 'remove_cpu'
+	| 'spectate'
+	| 'options'
+	| 'graphics_audio'
+	| 'leaderboard'
+	| 'controls';
+
+export interface MainMenuItem {
+	id: MainMenuActionId;
+	label: string;
+	disabled: boolean;
+}
+
+interface SessionMenuConfig {
+	viewMode: MenuViewMode;
+	mainMenuIndex: number;
+	title: string;
+	beginLabel: string;
+	endLabel: string;
+	allowSpectateToggle: boolean;
+}
+
+const SESSION_MENU_CONFIG: Record<SessionMode, SessionMenuConfig> = {
+	private: {
+		viewMode: 'PRIVATE_VECTORING',
+		mainMenuIndex: 0,
+		title: 'PRIVATE VECTORING',
+		beginLabel: 'BEGIN PRIVATE SERVER',
+		endLabel: 'END PRIVATE SERVER',
+		allowSpectateToggle: true
+	},
+	public: {
+		viewMode: 'PUBLIC_VECTORING',
+		mainMenuIndex: 1,
+		title: 'PUBLIC VECTORING',
+		beginLabel: 'BEGIN PUBLIC SERVER',
+		endLabel: 'END PUBLIC SERVER',
+		allowSpectateToggle: true
+	}
+};
+
+/** The session choices plus CANCEL. */
+const ENTER_GRID_ITEM_COUNT = edition.sessionChoices.length + 1;
+
+export interface LeaderboardEntryView {
+	playerTag?: string;
+	name: string;
+	score: number;
+	timestamp: number;
+	playStyle?: PlayStyleWire | string;
+}
+
+const STORAGE_KEY_NAME = 'vector_rush_player_name';
+const STORAGE_KEY_COLOR = 'vector_rush_player_color';
+const STORAGE_KEY_VEHICLE = 'vector_rush_vehicle';
+const STORAGE_KEY_PLAY_STYLE = 'vector_rush_play_style';
+const STORAGE_KEY_SFX_VOL = 'vector_rush_sfx_volume';
+const STORAGE_KEY_ENGINE_SOUND = 'vector_rush_engine_sound';
+
+/** Volume levels are stored as integer steps 0..10 (0 = OFF, 10 = 100%). */
+const VOLUME_STEPS = MUSIC_VOLUME_STEPS;
+const DEFAULT_SFX_STEP = 9;
+
+const MENU_BACK_ARROW_SVG = `<svg class="menu-back-arrow-svg" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="19" y1="12" x2="5" y2="12"></line><polyline points="12 19 5 12 12 5"></polyline></svg>`;
+
+export class GameMenu {
+	private active = false;
+	private mobileMode = false;
+	private externalInputAvailable = false;
+	private viewMode: MenuViewMode = 'MAIN';
+	private activeSessionMode: SessionMode | null = null;
+	private isRoomOwner = false;
+	private sessionPlayerCount = 0;
+	private sessionBotCount = 0;
+	private spectating = false;
+	private spectatedName = '';
+	private selectedIndex = 0;
+	private enterGridPopupOpen = false;
+	private enterGridPopupIndex = 0;
+	private leaveConfirmPopupOpen = false;
+	private leaveConfirmPopupIndex = 0;
+	private activeColorIndex = 0; // Default RED
+	private activeVehicleIndex = 0; // Default VEHICLE
+	private activePlayStyle: PlayStyleMode = 'GUARDIAN';
+	private playerName = 'PLAYER 1';
+	private vectorName = 'CPU 1';
+	private vectorVehicleIndex = 0; // 0 = PROTOTYPE, 1 = INTERCEPTOR, 2 = HYPERDRONE, 3 = SPECTRUM, 4 = NONE
+	private vectorColorIndex = -1; // -1 = AUTO, 0..4 = RED, BLUE, YELLOW, PINK, GREEN
+	private musicTrack: MusicTrackId = DEFAULT_MUSIC_TRACK;
+	private musicStep = DEFAULT_MUSIC_STEP;
+	private sfxStep = DEFAULT_SFX_STEP;
+	private engineSound = true;
+	private lastMusicStep = DEFAULT_MUSIC_STEP;
+	private lastSfxStep = DEFAULT_SFX_STEP;
+	private lockedColors: Record<number, string> = {};
+	private leaderboardData: LeaderboardEntryView[] = [];
+	private canvas: HTMLCanvasElement | null = null;
+	private overlayElem: HTMLElement | null = null;
+	private optElements: HTMLElement[] = [];
+	private callbacks: GameMenuCallbacks = {};
+
+	constructor(callbacks: GameMenuCallbacks = {}) {
+		this.callbacks = callbacks;
+		this.loadPersistedSettings();
+		this.applyAudioVolumes();
+		setMusicTrack(this.musicTrack);
+	}
+
+	private loadPersistedSettings(): void {
+		if (typeof window === 'undefined' || !window.localStorage) return;
+		try {
+			const savedName = window.localStorage.getItem(STORAGE_KEY_NAME);
+			if (savedName && savedName.trim().length > 0) {
+				this.playerName = savedName.trim().slice(0, 16).toUpperCase();
+			}
+			const savedColor = window.localStorage.getItem(STORAGE_KEY_COLOR);
+			if (savedColor) {
+				const hex = Number(savedColor);
+				const idx = VEHICLE_COLORS.findIndex((c) => c.hex === hex);
+				if (idx >= 0) {
+					this.activeColorIndex = idx;
+				}
+			}
+			const savedVehicle = window.localStorage.getItem(STORAGE_KEY_VEHICLE);
+			if (savedVehicle) {
+				const vIdx = VEHICLE_OPTIONS.indexOf(savedVehicle.toUpperCase());
+				if (vIdx >= 0) {
+					this.activeVehicleIndex = vIdx;
+				} else {
+					this.activeVehicleIndex = VEHICLE_OPTIONS.indexOf(DEFAULT_VEHICLE);
+				}
+			} else {
+				this.activeVehicleIndex = VEHICLE_OPTIONS.indexOf(DEFAULT_VEHICLE);
+			}
+			const savedPlayStyle = window.localStorage.getItem(STORAGE_KEY_PLAY_STYLE);
+			if (savedPlayStyle === 'MANUAL' || savedPlayStyle === 'manual') {
+				this.activePlayStyle = 'MANUAL';
+			} else if (savedPlayStyle === 'AUTO JUMP' || savedPlayStyle === 'autojump') {
+				this.activePlayStyle = 'AUTO JUMP';
+			} else {
+				this.activePlayStyle = 'GUARDIAN';
+			}
+			const savedTrack = window.localStorage.getItem(STORAGE_KEY_MUSIC_TRACK);
+			if (savedTrack === 'CHILL' || savedTrack === 'ENERGY') {
+				this.musicTrack = savedTrack;
+			} else {
+				this.musicTrack = DEFAULT_MUSIC_TRACK;
+			}
+			const savedMusic = window.localStorage.getItem(STORAGE_KEY_MUSIC_VOL);
+			if (savedMusic !== null && !isNaN(Number(savedMusic))) {
+				this.musicStep = Math.max(0, Math.min(VOLUME_STEPS, Math.round(Number(savedMusic))));
+			}
+			const savedSfx = window.localStorage.getItem(STORAGE_KEY_SFX_VOL);
+			if (savedSfx !== null && !isNaN(Number(savedSfx))) {
+				this.sfxStep = Math.max(0, Math.min(VOLUME_STEPS, Math.round(Number(savedSfx))));
+			}
+			const savedEngineSound = window.localStorage.getItem(STORAGE_KEY_ENGINE_SOUND);
+			if (savedEngineSound !== null) {
+				this.engineSound = savedEngineSound === 'true' || savedEngineSound === '1';
+			} else {
+				this.engineSound = true;
+			}
+			if (this.musicStep > 0) this.lastMusicStep = this.musicStep;
+			if (this.sfxStep > 0) this.lastSfxStep = this.sfxStep;
+		} catch {
+			// Ignore storage restrictions
+		}
+	}
+
+	private savePersistedMusicTrack(): void {
+		if (typeof window === 'undefined' || !window.localStorage) return;
+		try {
+			window.localStorage.setItem(STORAGE_KEY_MUSIC_TRACK, this.musicTrack);
+		} catch {
+			// Ignore
+		}
+	}
+
+	private savePersistedVolumes(): void {
+		if (typeof window === 'undefined' || !window.localStorage) return;
+		try {
+			window.localStorage.setItem(STORAGE_KEY_MUSIC_VOL, String(this.musicStep));
+			window.localStorage.setItem(STORAGE_KEY_SFX_VOL, String(this.sfxStep));
+		} catch {
+			// Ignore
+		}
+	}
+
+	private savePersistedEngineSound(enabled: boolean): void {
+		if (typeof window === 'undefined' || !window.localStorage) return;
+		try {
+			window.localStorage.setItem(STORAGE_KEY_ENGINE_SOUND, String(enabled));
+		} catch {
+			// Ignore
+		}
+	}
+
+	/** Applies the current music / sound FX volume steps to the audio engines. */
+	private applyAudioVolumes(): void {
+		// Music is capped internally at 50%: 100% on the UI = 0.5 actual volume
+		setMusicVolume((this.musicStep / VOLUME_STEPS) * MUSIC_VOLUME_CAP);
+		soundFX.setMasterVolume(this.sfxStep / VOLUME_STEPS);
+		soundFX.setLocalVehicleEngineSound(this.engineSound);
+	}
+
+	public getMusicVolume(): number {
+		return (this.musicStep / VOLUME_STEPS) * MUSIC_VOLUME_CAP;
+	}
+
+	public getSfxVolume(): number {
+		return this.sfxStep / VOLUME_STEPS;
+	}
+
+	/** Adjusts the music (channel 0) or sound FX (channel 1) volume by `delta` steps. */
+	private adjustVolume(channel: number, delta: number): void {
+		if (channel === 0) {
+			this.musicStep = Math.max(0, Math.min(VOLUME_STEPS, this.musicStep + delta));
+			if (this.musicStep > 0) this.lastMusicStep = this.musicStep;
+		} else {
+			this.sfxStep = Math.max(0, Math.min(VOLUME_STEPS, this.sfxStep + delta));
+			if (this.sfxStep > 0) this.lastSfxStep = this.sfxStep;
+		}
+		this.applyAudioVolumes();
+		this.savePersistedVolumes();
+		this.updateAudioVisuals();
+		soundFX.menuMove();
+	}
+
+	/** Toggles a channel between OFF and its last non-zero level. */
+	private toggleMute(channel: number): void {
+		if (channel === 0) {
+			this.musicStep = this.musicStep > 0 ? 0 : Math.max(1, this.lastMusicStep);
+		} else {
+			this.sfxStep = this.sfxStep > 0 ? 0 : Math.max(1, this.lastSfxStep);
+		}
+		this.applyAudioVolumes();
+		this.savePersistedVolumes();
+		this.updateAudioVisuals();
+	}
+
+	private volumeBarHtml(step: number): string {
+		if (step <= 0) {
+			return `<span class="vol-bar vol-off">${'□'.repeat(VOLUME_STEPS)}</span><span class="vol-pct">OFF</span>`;
+		}
+		return `<span class="vol-bar">${'■'.repeat(step)}${'□'.repeat(VOLUME_STEPS - step)}</span><span class="vol-pct">${step * 10}%</span>`;
+	}
+
+	private toggleBloom(): void {
+		const next = !isBloomEnabled();
+		setBloom(next);
+		soundFX.menuMove();
+		this.updateGraphicsAudioVisuals();
+	}
+
+	private toggleReflections(): void {
+		const next = !isReflectionsEnabled();
+		setReflections(next);
+		soundFX.menuMove();
+		this.updateGraphicsAudioVisuals();
+	}
+
+	public getMusicTrack(): MusicTrackId {
+		return this.musicTrack;
+	}
+
+	public getMusicTrackName(): string {
+		return this.musicTrack === 'CHILL' ? 'Chill' : 'Energy';
+	}
+
+	private cycleMusicTrack(_delta = 1): void {
+		this.musicTrack = this.musicTrack === 'CHILL' ? 'ENERGY' : 'CHILL';
+		this.savePersistedMusicTrack();
+		setMusicTrack(this.musicTrack);
+		soundFX.menuMove();
+		this.updateGraphicsAudioVisuals();
+		if (this.callbacks.onMusicTrackSelect) {
+			this.callbacks.onMusicTrackSelect(this.musicTrack);
+		}
+	}
+
+	private toggleMusicTrack(): void {
+		this.cycleMusicTrack(1);
+	}
+
+	private updateGraphicsAudioVisuals(): void {
+		if (this.viewMode !== 'GRAPHICS_AUDIO' || typeof document === 'undefined') return;
+		const bloomEl = document.getElementById('ga-bloom-value');
+		if (bloomEl) {
+			const on = isBloomEnabled();
+			bloomEl.className = `opt-value ${on ? 'toggle-on' : 'toggle-off'}`;
+			bloomEl.textContent = on ? 'ON' : 'OFF';
+		}
+		const refEl = document.getElementById('ga-reflections-value');
+		if (refEl) {
+			const on = isReflectionsEnabled();
+			refEl.className = `opt-value ${on ? 'toggle-on' : 'toggle-off'}`;
+			refEl.textContent = on ? 'ON' : 'OFF';
+		}
+		const trackEl = document.getElementById('ga-track-value');
+		if (trackEl) {
+			trackEl.textContent = this.getMusicTrackName().toUpperCase();
+		}
+		const musicEl = document.getElementById('audio-music-value');
+		if (musicEl) musicEl.innerHTML = this.volumeBarHtml(this.musicStep);
+		const sfxEl = document.getElementById('audio-sfx-value');
+		if (sfxEl) sfxEl.innerHTML = this.volumeBarHtml(this.sfxStep);
+		const engineSoundEl = document.getElementById('ga-engine-sound-value');
+		if (engineSoundEl) {
+			const on = this.isEngineSoundEnabled();
+			engineSoundEl.className = `opt-value ${on ? 'toggle-on' : 'toggle-off'}`;
+			engineSoundEl.textContent = on ? 'ON' : 'OFF';
+		}
+	}
+
+	public isEngineSoundEnabled(): boolean {
+		return this.engineSound;
+	}
+
+	public setEngineSound(enabled: boolean): void {
+		this.engineSound = Boolean(enabled);
+		this.savePersistedEngineSound(this.engineSound);
+		soundFX.setLocalVehicleEngineSound(this.engineSound);
+		this.updateGraphicsAudioVisuals();
+		if (this.callbacks.onEngineSoundToggle) {
+			this.callbacks.onEngineSoundToggle(this.engineSound);
+		}
+	}
+
+	public toggleEngineSound(): void {
+		this.setEngineSound(!this.engineSound);
+		soundFX.menuMove();
+	}
+
+	private updateAudioVisuals(): void {
+		this.updateGraphicsAudioVisuals();
+	}
+
+	private savePersistedName(name: string): void {
+		if (typeof window === 'undefined' || !window.localStorage) return;
+		try {
+			window.localStorage.setItem(STORAGE_KEY_NAME, name);
+		} catch {
+			// Ignore
+		}
+	}
+
+	private savePersistedColor(hex: number): void {
+		if (typeof window === 'undefined' || !window.localStorage) return;
+		try {
+			window.localStorage.setItem(STORAGE_KEY_COLOR, String(hex));
+		} catch {
+			// Ignore
+		}
+	}
+
+	public setCallbacks(callbacks: GameMenuCallbacks): void {
+		this.callbacks = { ...this.callbacks, ...callbacks };
+	}
+
+	private menuNotice: string | null = null;
+
+	public setNotice(message: string | null): void {
+		const next = message && message.trim().length > 0 ? message.trim() : null;
+		if (this.menuNotice === next) return;
+		this.menuNotice = next;
+		if (this.active && this.viewMode === 'MAIN') {
+			this.renderDOM();
+		}
+	}
+
+	public setMobileMode(enabled: boolean): void {
+		const next = Boolean(enabled);
+		if (this.mobileMode === next) return;
+		this.mobileMode = next;
+		if (!this.isControlsAvailable() && this.viewMode === 'CONTROLS') {
+			this.viewMode = 'MAIN';
+			this.overlayElem?.classList.remove('controls-view');
+		}
+		if (this.active) {
+			this.clampSelectionToEnabled();
+			this.renderDOM();
+		}
+	}
+
+	public isMobileMode(): boolean {
+		return this.mobileMode;
+	}
+
+	/**
+	 * Shows the CONTROLS submenu on desktop, and dynamically on mobile/tablet
+	 * whenever a gamepad or physical hardware keyboard is connected/detected.
+	 */
+	public isControlsAvailable(): boolean {
+		return !this.mobileMode || this.externalInputAvailable;
+	}
+
+	public setExternalInputAvailable(available: boolean): void {
+		const next = Boolean(available);
+		if (this.externalInputAvailable === next) return;
+		const wasAvailable = this.isControlsAvailable();
+		this.externalInputAvailable = next;
+		const nowAvailable = this.isControlsAvailable();
+		if (wasAvailable === nowAvailable) return;
+
+		if (!nowAvailable && this.viewMode === 'CONTROLS') {
+			this.viewMode = 'MAIN';
+			this.overlayElem?.classList.remove('controls-view');
+			if (this.active) {
+				this.clampSelectionToEnabled();
+				this.renderDOM();
+			}
+			return;
+		}
+		if (this.active && this.viewMode === 'MAIN') {
+			this.clampSelectionToEnabled();
+			this.renderDOM();
+		}
+	}
+
+	public getMainMenuItems(): MainMenuItem[] {
+		const inSession = this.hasActiveSession();
+		if (inSession) {
+			const sessionLabel = this.activeSessionMode === 'private' ? 'END SESSION' : 'LEAVE SESSION';
+			const spectateLabel = this.spectating
+				? (this.spectatedName ? `STOP SPECTATING (${this.spectatedName})` : 'STOP SPECTATING')
+				: 'SPECTATE';
+			const items: MainMenuItem[] = [
+				{ id: 'end_session', label: sessionLabel, disabled: false }
+			];
+			if (this.canManageBots()) {
+				items.push({ id: 'add_cpu', label: 'ADD CPU', disabled: this.sessionPlayerCount >= 4 });
+			}
+			if (this.canRemoveBots()) {
+				items.push({ id: 'remove_cpu', label: 'REMOVE CPU', disabled: this.sessionBotCount <= 0 });
+			}
+			items.push(
+				{ id: 'spectate', label: spectateLabel, disabled: !this.spectating && this.sessionPlayerCount <= 1 },
+				{ id: 'options', label: 'OPTIONS', disabled: false },
+				{ id: 'graphics_audio', label: 'GRAPHICS & AUDIO', disabled: false },
+				{ id: 'leaderboard', label: 'LEADERBOARD', disabled: false }
+			);
+			if (this.isControlsAvailable()) {
+				items.push({ id: 'controls', label: 'CONTROLS', disabled: false });
+			}
+			return items;
+		}
+
+		const items: MainMenuItem[] = [
+			{ id: 'enter_grid', label: 'ENTER GRID', disabled: false }
+		];
+		items.push(
+			{ id: 'options', label: 'OPTIONS', disabled: false },
+			{ id: 'graphics_audio', label: 'GRAPHICS & AUDIO', disabled: false },
+			{ id: 'leaderboard', label: 'LEADERBOARD', disabled: false }
+		);
+		if (this.isControlsAvailable()) {
+			items.push({ id: 'controls', label: 'CONTROLS', disabled: false });
+		}
+		return items;
+	}
+
+	public init(canvasId = 'game-canvas', overlayId = 'game-menu-overlay'): boolean {
+		if (typeof document === 'undefined') return false;
+
+		this.canvas = document.getElementById(canvasId) as HTMLCanvasElement;
+		this.overlayElem = document.getElementById(overlayId);
+
+		if (!this.overlayElem && this.canvas && this.canvas.parentElement) {
+			this.overlayElem = document.createElement('div');
+			this.overlayElem.id = overlayId;
+			this.overlayElem.className = 'menu-hidden';
+			this.canvas.parentElement.appendChild(this.overlayElem);
+		}
+
+		if (this.overlayElem) {
+			if (typeof this.overlayElem.addEventListener === 'function') {
+				this.overlayElem.addEventListener('click', (ev) => {
+					if (
+						this.mobileMode &&
+						this.active &&
+						this.viewMode === 'MAIN' &&
+						!this.enterGridPopupOpen &&
+						!this.leaveConfirmPopupOpen &&
+						ev.target === this.overlayElem
+					) {
+						this.close();
+					}
+				});
+			}
+			this.renderDOM();
+		}
+
+		return true;
+	}
+
+	public isOpen(): boolean {
+		return this.active;
+	}
+
+	public isOptionsOpen(): boolean {
+		return this.active && this.viewMode === 'OPTIONS';
+	}
+
+	public isAddVectorOpen(): boolean {
+		return this.active && this.viewMode === 'ADD_VECTOR';
+	}
+
+	public isLeaderboardOpen(): boolean {
+		return this.active && this.viewMode === 'LEADERBOARD';
+	}
+
+	public isSubmenuOpen(): boolean {
+		return (this.active && this.viewMode !== 'MAIN') || this.enterGridPopupOpen || this.leaveConfirmPopupOpen;
+	}
+
+	public isEnterGridPopupOpen(): boolean {
+		return this.enterGridPopupOpen;
+	}
+
+	public openEnterGridPopup(): void {
+		if (this.enterGridPopupOpen) return;
+		this.enterGridPopupOpen = true;
+		this.enterGridPopupIndex = 0;
+		soundFX.menuOpen();
+		this.renderDOM();
+	}
+
+	public closeEnterGridPopup(): void {
+		if (!this.enterGridPopupOpen) return;
+		this.enterGridPopupOpen = false;
+		soundFX.menuBack();
+		this.renderDOM();
+	}
+
+	public isLeaveConfirmPopupOpen(): boolean {
+		return this.leaveConfirmPopupOpen;
+	}
+
+	public openLeaveConfirmPopup(): void {
+		if (this.leaveConfirmPopupOpen) return;
+		this.leaveConfirmPopupOpen = true;
+		this.leaveConfirmPopupIndex = 0;
+		soundFX.menuOpen();
+		this.renderDOM();
+	}
+
+	public closeLeaveConfirmPopup(): void {
+		if (!this.leaveConfirmPopupOpen) return;
+		this.leaveConfirmPopupOpen = false;
+		soundFX.menuBack();
+		this.renderDOM();
+	}
+
+	private getSessionModeForView(view: MenuViewMode = this.viewMode): SessionMode | null {
+		if (view === 'PRIVATE_VECTORING') return 'private';
+		if (view === 'PUBLIC_VECTORING') return 'public';
+		return null;
+	}
+
+	public getActiveSessionMode(): SessionMode | null {
+		return this.activeSessionMode;
+	}
+
+	public setActiveSessionMode(mode: SessionMode | null, isRoomOwner = false): void {
+		this.activeSessionMode = mode;
+		this.isRoomOwner = mode === 'private' && Boolean(isRoomOwner);
+		if (!mode) {
+			this.sessionPlayerCount = 0;
+			this.sessionBotCount = 0;
+			this.spectating = false;
+			this.spectatedName = '';
+			this.lockedColors = {};
+		}
+		if (!this.canManageBots() && this.viewMode === 'ADD_VECTOR') {
+			this.viewMode = 'MAIN';
+			if (this.overlayElem) {
+				this.overlayElem.classList.remove('options-view');
+				this.overlayElem.classList.remove('add-vector-view');
+			}
+		}
+		if (this.active) {
+			this.clampSelectionToEnabled();
+			this.renderDOM();
+		}
+	}
+
+	private clampSelectionToEnabled(): void {
+		if (this.enterGridPopupOpen || this.leaveConfirmPopupOpen) return;
+		const total = this.getItemCount();
+		if (this.selectedIndex >= total) {
+			this.selectedIndex = 0;
+		}
+		if (!this.isItemDisabled(this.selectedIndex)) return;
+		for (let i = 0; i < total; i++) {
+			if (!this.isItemDisabled(i)) {
+				this.selectedIndex = i;
+				break;
+			}
+		}
+	}
+
+	public setSpectateState(spectating: boolean, targetName = ''): void {
+		this.spectating = Boolean(spectating);
+		this.spectatedName = targetName || '';
+		if (this.active && this.viewMode === 'MAIN') {
+			this.clampSelectionToEnabled();
+			this.renderDOM();
+		}
+	}
+
+	public setSessionCounts(playerCount: number, botCount: number): void {
+		this.sessionPlayerCount = Math.max(0, playerCount);
+		this.sessionBotCount = Math.max(0, botCount);
+		if (this.active && this.viewMode === 'MAIN') {
+			this.clampSelectionToEnabled();
+			this.renderDOM();
+		}
+	}
+
+	public hasActiveSession(): boolean {
+		return this.activeSessionMode === 'private' || this.activeSessionMode === 'public';
+	}
+
+	public canManageBots(): boolean {
+		return this.activeSessionMode === 'public' || (this.activeSessionMode === 'private' && this.isRoomOwner);
+	}
+
+	public canRemoveBots(): boolean {
+		return this.activeSessionMode === 'public' || (this.activeSessionMode === 'private' && this.isRoomOwner);
+	}
+
+	private getNextCpuName(): string {
+		const existingNames = new Set<string>();
+		if (this.playerName) {
+			existingNames.add(this.playerName.trim().toUpperCase());
+		}
+		for (const locker of Object.values(this.lockedColors)) {
+			if (locker) {
+				existingNames.add(locker.trim().toUpperCase());
+			}
+		}
+		for (let n = 1; n <= 8; n++) {
+			const candidate = `CPU ${n}`;
+			if (!existingNames.has(candidate)) {
+				return candidate;
+			}
+		}
+		return `CPU ${this.sessionBotCount + 1}`;
+	}
+
+	public isItemDisabled(index: number): boolean {
+		if (this.enterGridPopupOpen || this.leaveConfirmPopupOpen) return false;
+		if (this.viewMode === 'MAIN') {
+			const items = this.getMainMenuItems();
+			return items[index]?.disabled ?? false;
+		}
+		if (this.viewMode === 'ADD_VECTOR') {
+			if (index === 0 || index === 2 || index === 3) return true; // Name, Speed (fixed by vehicle), and Play Style are non-editable / disabled
+			if (index >= 5 && index <= 9) {
+				const color = VEHICLE_COLORS[index - 5];
+				return this.isColorLockedForVector(color.hex);
+			}
+			return false;
+		}
+		return false;
+	}
+
+	public getPlayerName(): string {
+		return this.playerName;
+	}
+
+	public setPlayerName(name: string, notify = false): void {
+		const oldName = this.playerName;
+		const cleaned = String(name || '')
+			.replace(/[^\w\s\-_.]/g, '')
+			.trim()
+			.slice(0, 16)
+			.toUpperCase();
+		this.playerName = cleaned.length > 0 ? cleaned : 'PLAYER 1';
+		const activeHex = this.getActiveColorHex();
+		if (this.lockedColors[activeHex] === oldName) {
+			this.lockedColors[activeHex] = this.playerName;
+		}
+		this.savePersistedName(this.playerName);
+		if (typeof document !== 'undefined') {
+			const inputEl = document.getElementById('player-name-input') as HTMLInputElement | null;
+			if (inputEl && inputEl.value !== this.playerName) {
+				inputEl.value = this.playerName;
+			}
+			const activeBadge = document.querySelector(
+				`#color-opt-${this.activeColorIndex} .color-locked-badge`
+			) as HTMLElement | null;
+			if (activeBadge && activeBadge.textContent !== this.playerName) {
+				activeBadge.textContent = this.playerName;
+			}
+		}
+		if (notify && this.callbacks.onNameChange) {
+			this.callbacks.onNameChange(this.playerName);
+		}
+	}
+
+	private savePersistedVehicle(vehicle: string): void {
+		if (typeof window === 'undefined' || !window.localStorage) return;
+		try {
+			window.localStorage.setItem(STORAGE_KEY_VEHICLE, vehicle);
+		} catch {
+			// Ignore
+		}
+	}
+
+	public getActiveVehicle(): string {
+		return VEHICLE_OPTIONS[this.activeVehicleIndex] || DEFAULT_VEHICLE;
+	}
+
+	public getVehicleDisplayName(veh?: string): string {
+		const v = (veh || this.getActiveVehicle()).toUpperCase();
+		if (v === 'NONE') return 'None';
+		if (v === 'INTERCEPTOR') return 'Interceptor';
+		if (v === 'HYPERDRONE') return 'VTOL Drone';
+		if (v === 'HOLOCYCLE') return 'Holo Cycle';
+		if (v === 'SPECTRUM') return 'Spectrum';
+		return 'Prototype';
+	}
+
+	public cycleVehicle(dir = 1): void {
+		this.activeVehicleIndex = (this.activeVehicleIndex + dir + VEHICLE_OPTIONS.length) % VEHICLE_OPTIONS.length;
+		const veh = this.getActiveVehicle();
+		this.savePersistedVehicle(veh);
+		const textEl = document.getElementById('opt-vehicle-text');
+		if (textEl) {
+			textEl.textContent = this.getVehicleDisplayName(veh);
+		} else {
+			const valEl = document.getElementById('opt-vehicle-val');
+			if (valEl) {
+				valEl.textContent = `◀ ${this.getVehicleDisplayName(veh)} ▶`;
+			}
+		}
+		const spdEl = document.getElementById('opt-speed-text');
+		if (spdEl) {
+			spdEl.textContent = this.getSpeedDisplayName(getVehicleSpeedTier(veh));
+		}
+		soundFX.menuMove();
+		if (this.callbacks.onVehicleSelect) {
+			this.callbacks.onVehicleSelect(veh);
+		}
+	}
+
+	public getActiveSpeed(): VehicleSpeedTier {
+		return getVehicleSpeedTier(this.getActiveVehicle());
+	}
+
+	public getSpeedDisplayName(speed?: VehicleSpeedTier): string {
+		const s = speed || this.getActiveSpeed();
+		if (s === 'SLOWER') return 'Slower';
+		if (s === 'HURRY') return 'Hurry';
+		return 'Standard';
+	}
+
+	private savePersistedPlayStyle(style: PlayStyleMode): void {
+		if (typeof window === 'undefined' || !window.localStorage) return;
+		try {
+			const wire = style === 'GUARDIAN' ? 'guardian' : style === 'AUTO JUMP' ? 'autojump' : 'manual';
+			window.localStorage.setItem(STORAGE_KEY_PLAY_STYLE, wire);
+		} catch {
+			// Ignore
+		}
+	}
+
+	public getActivePlayStyle(): PlayStyleMode {
+		return this.activePlayStyle;
+	}
+
+	public getActivePlayStyleWire(): PlayStyleWire {
+		return this.activePlayStyle === 'GUARDIAN' ? 'guardian' : this.activePlayStyle === 'AUTO JUMP' ? 'autojump' : 'manual';
+	}
+
+	public setPlayStyle(style: PlayStyleMode): void {
+		if (style !== 'GUARDIAN' && style !== 'AUTO JUMP' && style !== 'MANUAL') return;
+		this.activePlayStyle = style;
+		this.savePersistedPlayStyle(style);
+		if (typeof document !== 'undefined') {
+			const textEl = document.getElementById('opt-playstyle-text');
+			if (textEl) {
+				textEl.textContent = style;
+			} else {
+				const valEl = document.getElementById('opt-playstyle-val');
+				if (valEl) {
+					valEl.textContent = `◀ ${style} ▶`;
+				}
+			}
+		}
+		if (this.callbacks.onPlayStyleSelect) {
+			this.callbacks.onPlayStyleSelect(style);
+		}
+	}
+
+	public cyclePlayStyle(dir = 1): void {
+		const order: PlayStyleMode[] = ['GUARDIAN', 'AUTO JUMP', 'MANUAL'];
+		const idx = order.indexOf(this.activePlayStyle);
+		const nextIdx = (idx + dir + order.length) % order.length;
+		this.setPlayStyle(order[nextIdx]);
+		soundFX.menuMove();
+	}
+
+	public getActiveColorHex(): number {
+		return VEHICLE_COLORS[this.activeColorIndex].hex;
+	}
+
+	public setActiveColorHex(hex: number): void {
+		const idx = VEHICLE_COLORS.findIndex((c) => c.hex === hex);
+		if (idx >= 0) {
+			const prevHex = this.getActiveColorHex();
+			if (this.playerName && this.lockedColors[prevHex] === this.playerName) {
+				delete this.lockedColors[prevHex];
+			}
+			this.activeColorIndex = idx;
+			if (this.playerName) {
+				this.lockedColors[hex] = this.playerName;
+			}
+			this.savePersistedColor(hex);
+			if (this.viewMode === 'OPTIONS') {
+				this.updateActiveColorVisuals();
+			}
+		}
+	}
+
+	public setLockedColors(locked: Record<number, string>): void {
+		this.lockedColors = locked || {};
+		if (this.active && this.viewMode === 'OPTIONS') {
+			this.updateActiveColorVisuals();
+		} else if (this.active && this.viewMode === 'ADD_VECTOR') {
+			if (this.vectorColorIndex >= 0 && this.isColorLockedForVector(VEHICLE_COLORS[this.vectorColorIndex].hex)) {
+				this.vectorColorIndex = -1;
+			}
+			this.vectorName = this.getNextCpuName();
+			if (typeof document !== 'undefined') {
+				const nameEl = document.getElementById('vector-name-val');
+				if (nameEl) nameEl.textContent = this.vectorName;
+			}
+			this.updateActiveVectorColorVisuals();
+		}
+	}
+
+	public isColorLockedByOther(colorHex: number): boolean {
+		if (colorHex === this.getActiveColorHex()) {
+			return false;
+		}
+		const locker = this.lockedColors[colorHex];
+		if (!locker) {
+			return false;
+		}
+		if (this.playerName && locker.trim().toUpperCase() === this.playerName.trim().toUpperCase()) {
+			return false;
+		}
+		return true;
+	}
+
+	public isColorLockedForVector(colorHex: number): boolean {
+		if (colorHex === this.getActiveColorHex()) {
+			return true;
+		}
+		return this.isColorLockedByOther(colorHex);
+	}
+
+	public getColorLockerForVector(colorHex: number): string {
+		if (colorHex === this.getActiveColorHex()) {
+			return (this.playerName && this.playerName.trim()) || 'PLAYER 1';
+		}
+		return this.lockedColors[colorHex] || '';
+	}
+
+	public open(force = false): void {
+		if (this.active && !force) return;
+		this.active = true;
+		this.viewMode = 'MAIN';
+		this.enterGridPopupOpen = false;
+		this.leaveConfirmPopupOpen = false;
+		this.commitNameInputIfPresent();
+		this.selectedIndex = 0;
+		this.clampSelectionToEnabled();
+		soundFX.menuOpen();
+
+		if (this.overlayElem) {
+			this.overlayElem.classList.remove('menu-hidden');
+			this.overlayElem.classList.remove('options-view');
+			this.overlayElem.classList.remove('leaderboard-view');
+			this.overlayElem.classList.remove('graphics-audio-view');
+			this.overlayElem.classList.remove('vectoring-view');
+			this.overlayElem.classList.remove('controls-view');
+			this.overlayElem.classList.remove('add-vector-view');
+			this.overlayElem.classList.add('menu-visible');
+		}
+
+		this.renderDOM();
+
+		if (this.callbacks.onOpen) {
+			this.callbacks.onOpen();
+		}
+	}
+
+	public close(silent = false): void {
+		if (!this.active) return;
+		if (!silent) soundFX.menuBack();
+		this.enterGridPopupOpen = false;
+		this.leaveConfirmPopupOpen = false;
+		this.menuNotice = null;
+		const wasOptions = this.viewMode === 'OPTIONS';
+		const wasLb = this.viewMode === 'LEADERBOARD';
+		const wasGA = this.viewMode === 'GRAPHICS_AUDIO';
+		const wasControls = this.viewMode === 'CONTROLS';
+		const wasAddVector = this.viewMode === 'ADD_VECTOR';
+		this.commitNameInputIfPresent();
+		this.active = false;
+		this.viewMode = 'MAIN';
+
+		if (this.overlayElem) {
+			this.overlayElem.classList.remove('menu-visible');
+			this.overlayElem.classList.remove('options-view');
+			this.overlayElem.classList.remove('leaderboard-view');
+			this.overlayElem.classList.remove('graphics-audio-view');
+			this.overlayElem.classList.remove('vectoring-view');
+			this.overlayElem.classList.remove('controls-view');
+			this.overlayElem.classList.remove('add-vector-view');
+			this.overlayElem.classList.add('menu-hidden');
+		}
+		if (this.canvas) {
+			this.canvas.classList.remove('blurred');
+		}
+
+		if (wasOptions && this.callbacks.onOptionsClose) {
+			this.callbacks.onOptionsClose();
+		}
+		if (wasLb && this.callbacks.onLeaderboardClose) {
+			this.callbacks.onLeaderboardClose();
+		}
+		if (wasGA && this.callbacks.onGraphicsAudioClose) {
+			this.callbacks.onGraphicsAudioClose();
+		}
+		if (wasControls && this.callbacks.onControlsClose) {
+			this.callbacks.onControlsClose();
+		}
+
+		if (this.callbacks.onClose) {
+			this.callbacks.onClose();
+		}
+	}
+
+	public toggle(): void {
+		if (this.active) {
+			this.close();
+		} else {
+			this.open();
+		}
+	}
+
+	public openSessionView(_mode?: SessionMode): void {
+		this.open();
+	}
+
+	public openPrivateVectoring(): void {
+		this.open();
+	}
+
+	public openPublicVectoring(): void {
+		this.open();
+	}
+
+	public openSessionSubmenu(_mode?: SessionMode): void {
+		this.open();
+	}
+
+	public openOptions(): void {
+		this.viewMode = 'OPTIONS';
+		// Select the currently active color item (indices 3..7)
+		this.selectedIndex = 3 + this.activeColorIndex;
+
+		if (this.overlayElem) {
+			this.overlayElem.classList.remove('leaderboard-view');
+			this.overlayElem.classList.remove('controls-view');
+			this.overlayElem.classList.remove('graphics-audio-view');
+			this.overlayElem.classList.remove('vectoring-view');
+			this.overlayElem.classList.add('options-view');
+		}
+		if (this.canvas) {
+			this.canvas.classList.remove('blurred');
+		}
+
+		this.renderDOM();
+
+		if (this.callbacks.onOptionsOpen) {
+			this.callbacks.onOptionsOpen();
+		}
+	}
+
+	public openAddVector(): void {
+		if (!this.canManageBots()) return;
+		this.active = true;
+		this.viewMode = 'ADD_VECTOR';
+		this.vectorName = this.getNextCpuName();
+		this.vectorVehicleIndex = 0; // PROTOTYPE
+		this.vectorColorIndex = -1; // AUTO
+		this.selectedIndex = 10; // Cursor initially on ADD CPU button
+
+		if (this.overlayElem) {
+			this.overlayElem.classList.remove('menu-hidden');
+			this.overlayElem.classList.remove('leaderboard-view');
+			this.overlayElem.classList.remove('controls-view');
+			this.overlayElem.classList.remove('graphics-audio-view');
+			this.overlayElem.classList.remove('vectoring-view');
+			this.overlayElem.classList.add('menu-visible');
+			this.overlayElem.classList.add('options-view');
+			this.overlayElem.classList.add('add-vector-view');
+		}
+		if (this.canvas) {
+			this.canvas.classList.remove('blurred');
+		}
+
+		this.renderDOM();
+	}
+
+	public getVectorVehicleDisplayName(veh?: string): string {
+		const v = (veh || VECTOR_VEHICLE_OPTIONS[this.vectorVehicleIndex]).toUpperCase();
+		if (v === 'NONE') return 'None';
+		if (v === 'INTERCEPTOR') return 'Interceptor';
+		if (v === 'HYPERDRONE') return 'VTOL Drone';
+		if (v === 'HOLOCYCLE') return 'Holo Cycle';
+		if (v === 'SPECTRUM') return 'Spectrum';
+		return 'Prototype';
+	}
+
+	public cycleVectorVehicle(dir = 1): void {
+		this.vectorVehicleIndex =
+			(this.vectorVehicleIndex + dir + VECTOR_VEHICLE_OPTIONS.length) % VECTOR_VEHICLE_OPTIONS.length;
+		const veh = VECTOR_VEHICLE_OPTIONS[this.vectorVehicleIndex];
+		const textEl = document.getElementById('vector-vehicle-text');
+		if (textEl) {
+			textEl.textContent = this.getVectorVehicleDisplayName(veh);
+		}
+		const spdEl = document.getElementById('vector-speed-text');
+		if (spdEl) {
+			spdEl.textContent = this.getSpeedDisplayName(getVehicleSpeedTier(veh));
+		}
+		soundFX.menuMove();
+	}
+
+	private updateActiveVectorColorVisuals(): void {
+		if (this.viewMode !== 'ADD_VECTOR' || typeof document === 'undefined') return;
+		const autoEl = document.getElementById('vector-color-opt-auto');
+		if (autoEl) {
+			if (this.vectorColorIndex === -1) {
+				autoEl.classList.add('active-color');
+			} else {
+				autoEl.classList.remove('active-color');
+			}
+		}
+		for (let i = 0; i < 5; i++) {
+			const el = document.getElementById(`vector-color-opt-${i}`);
+			if (!el) continue;
+			const color = VEHICLE_COLORS[i];
+			const lockedBy = this.getColorLockerForVector(color.hex);
+			if (i === this.vectorColorIndex) {
+				el.classList.add('active-color');
+			} else {
+				el.classList.remove('active-color');
+			}
+			if (lockedBy) {
+				el.classList.add('color-locked', 'disabled');
+			} else {
+				el.classList.remove('color-locked', 'disabled');
+			}
+			const badgeEl = el.querySelector('.color-locked-badge') as HTMLElement | null;
+			if (badgeEl) {
+				badgeEl.textContent = lockedBy || '';
+				badgeEl.style.color = color.css;
+				badgeEl.style.textShadow = `0 0 4px ${color.css}, 0 0 10px ${color.css}`;
+			}
+		}
+	}
+
+	private confirmAddVector(): void {
+		if (!this.canManageBots()) return;
+		const finalName = this.getNextCpuName();
+		const vehOpt = VECTOR_VEHICLE_OPTIONS[this.vectorVehicleIndex];
+		const config: {
+			name?: string;
+			vehicle?: string;
+			color?: number;
+		} = {
+			name: finalName,
+			vehicle: vehOpt,
+			color: this.vectorColorIndex === -1 ? undefined : VEHICLE_COLORS[this.vectorColorIndex].hex
+		};
+		this.close(true);
+		this.selectedIndex = 1;
+		if (this.callbacks.onAddVector) {
+			this.callbacks.onAddVector(config);
+		}
+	}
+
+	public openControls(): void {
+		if (!this.isControlsAvailable()) return;
+		this.viewMode = 'CONTROLS';
+		this.selectedIndex = 0; // Focus on Back button
+
+		if (this.overlayElem) {
+			this.overlayElem.classList.remove('leaderboard-view');
+			this.overlayElem.classList.remove('options-view');
+			this.overlayElem.classList.remove('graphics-audio-view');
+			this.overlayElem.classList.remove('vectoring-view');
+			this.overlayElem.classList.add('controls-view');
+		}
+		if (this.canvas) {
+			this.canvas.classList.remove('blurred');
+		}
+
+		this.renderDOM();
+
+		if (this.callbacks.onControlsOpen) {
+			this.callbacks.onControlsOpen();
+		}
+	}
+
+	public isControlsOpen(): boolean {
+		return this.active && this.viewMode === 'CONTROLS';
+	}
+
+	public openGraphicsAudio(): void {
+		this.viewMode = 'GRAPHICS_AUDIO';
+		this.selectedIndex = 0;
+
+		if (this.overlayElem) {
+			this.overlayElem.classList.remove('leaderboard-view');
+			this.overlayElem.classList.remove('options-view');
+			this.overlayElem.classList.remove('controls-view');
+			this.overlayElem.classList.remove('vectoring-view');
+			this.overlayElem.classList.add('graphics-audio-view');
+		}
+		if (this.canvas) {
+			this.canvas.classList.remove('blurred');
+		}
+
+		this.renderDOM();
+
+		if (this.callbacks.onGraphicsAudioOpen) {
+			this.callbacks.onGraphicsAudioOpen();
+		}
+	}
+
+	public openAudio(): void {
+		this.openGraphicsAudio();
+	}
+
+	public isGraphicsAudioOpen(): boolean {
+		return this.active && this.viewMode === 'GRAPHICS_AUDIO';
+	}
+
+	public isAudioOpen(): boolean {
+		return this.isGraphicsAudioOpen();
+	}
+
+	public openLeaderboard(): void {
+		this.viewMode = 'LEADERBOARD';
+		this.selectedIndex = 0; // Focus on Back button
+
+		if (this.overlayElem) {
+			this.overlayElem.classList.remove('options-view');
+			this.overlayElem.classList.remove('controls-view');
+			this.overlayElem.classList.remove('graphics-audio-view');
+			this.overlayElem.classList.remove('vectoring-view');
+			this.overlayElem.classList.add('leaderboard-view');
+		}
+		if (this.canvas) {
+			this.canvas.classList.remove('blurred');
+		}
+
+		this.renderDOM();
+
+		if (this.callbacks.onLeaderboardOpen) {
+			this.callbacks.onLeaderboardOpen();
+		}
+	}
+
+	public setLeaderboardData(entries: LeaderboardEntryView[]): void {
+		this.leaderboardData = entries || [];
+		if (this.active && this.viewMode === 'LEADERBOARD') {
+			this.renderDOM();
+		}
+	}
+
+	public backToMain(silent = false): void {
+		if (this.enterGridPopupOpen) {
+			this.closeEnterGridPopup();
+			return;
+		}
+		if (this.leaveConfirmPopupOpen) {
+			this.closeLeaveConfirmPopup();
+			return;
+		}
+		if (!silent) soundFX.menuBack();
+		const wasOptions = this.viewMode === 'OPTIONS';
+		const wasControls = this.viewMode === 'CONTROLS';
+		const wasLb = this.viewMode === 'LEADERBOARD';
+		const wasGA = this.viewMode === 'GRAPHICS_AUDIO';
+		const wasAddVector = this.viewMode === 'ADD_VECTOR';
+		this.commitNameInputIfPresent();
+		this.viewMode = 'MAIN';
+
+		const targetId: MainMenuActionId | null = wasAddVector
+			? 'add_cpu'
+			: wasOptions
+				? 'options'
+				: wasGA
+					? 'graphics_audio'
+					: wasLb
+						? 'leaderboard'
+						: wasControls
+							? 'controls'
+							: null;
+		if (targetId) {
+			const idx = this.getMainMenuItems().findIndex((item) => item.id === targetId);
+			this.selectedIndex = idx >= 0 ? idx : 0;
+		} else {
+			this.selectedIndex = 0;
+		}
+
+		this.clampSelectionToEnabled();
+
+		if (this.overlayElem) {
+			this.overlayElem.classList.remove('options-view');
+			this.overlayElem.classList.remove('leaderboard-view');
+			this.overlayElem.classList.remove('graphics-audio-view');
+			this.overlayElem.classList.remove('vectoring-view');
+			this.overlayElem.classList.remove('controls-view');
+			this.overlayElem.classList.remove('add-vector-view');
+		}
+
+		this.renderDOM();
+
+		if (wasOptions && this.callbacks.onOptionsClose) {
+			this.callbacks.onOptionsClose();
+		}
+		if (wasLb && this.callbacks.onLeaderboardClose) {
+			this.callbacks.onLeaderboardClose();
+		}
+		if (wasGA && this.callbacks.onGraphicsAudioClose) {
+			this.callbacks.onGraphicsAudioClose();
+		}
+		if (wasControls && this.callbacks.onControlsClose) {
+			this.callbacks.onControlsClose();
+		}
+	}
+
+	private commitNameInputIfPresent(blurInput = true): void {
+		if (typeof document === 'undefined') return;
+		const inputEl = document.getElementById('player-name-input') as HTMLInputElement | null;
+		if (!inputEl) return;
+		const cleaned = inputEl.value
+			.replace(/[^\w\s\-_.]/g, '')
+			.trim()
+			.slice(0, 16)
+			.toUpperCase();
+		if (cleaned.length > 0 && cleaned !== this.playerName) {
+			this.setPlayerName(cleaned, true);
+		} else if (inputEl.value !== this.playerName) {
+			inputEl.value = this.playerName;
+		}
+		if (blurInput) {
+			inputEl.blur();
+		}
+	}
+
+	public getSelectedIndex(): number {
+		return this.selectedIndex;
+	}
+
+	private getItemCount(): number {
+		if (this.viewMode === 'MAIN') {
+			if (this.enterGridPopupOpen) return ENTER_GRID_ITEM_COUNT;
+			if (this.leaveConfirmPopupOpen) return 2;
+			return this.getMainMenuItems().length;
+		}
+		if (this.viewMode === 'OPTIONS') return 9;
+		if (this.viewMode === 'ADD_VECTOR') return 12;
+		if (this.viewMode === 'CONTROLS') return 1;
+		if (this.viewMode === 'GRAPHICS_AUDIO') return 7;
+		if (this.viewMode === 'LEADERBOARD') return 1;
+		return 1;
+	}
+
+	public navigateUp(): void {
+		this.commitNameInputIfPresent();
+		if (this.enterGridPopupOpen) {
+			this.enterGridPopupIndex =
+				(this.enterGridPopupIndex - 1 + ENTER_GRID_ITEM_COUNT) % ENTER_GRID_ITEM_COUNT;
+			soundFX.menuMove();
+			this.updateSelectionVisuals();
+			return;
+		}
+		if (this.leaveConfirmPopupOpen) {
+			this.leaveConfirmPopupIndex = (this.leaveConfirmPopupIndex - 1 + 2) % 2;
+			soundFX.menuMove();
+			this.updateSelectionVisuals();
+			return;
+		}
+		const total = this.getItemCount();
+		if (total <= 1) return;
+		let prev = (this.selectedIndex - 1 + total) % total;
+		let tries = 0;
+		while (this.isItemDisabled(prev) && tries < total) {
+			prev = (prev - 1 + total) % total;
+			tries++;
+		}
+		if (!this.isItemDisabled(prev)) {
+			this.selectedIndex = prev;
+			soundFX.menuMove();
+			this.updateSelectionVisuals();
+		}
+	}
+
+	public navigateDown(): void {
+		this.commitNameInputIfPresent();
+		if (this.enterGridPopupOpen) {
+			this.enterGridPopupIndex = (this.enterGridPopupIndex + 1) % ENTER_GRID_ITEM_COUNT;
+			soundFX.menuMove();
+			this.updateSelectionVisuals();
+			return;
+		}
+		if (this.leaveConfirmPopupOpen) {
+			this.leaveConfirmPopupIndex = (this.leaveConfirmPopupIndex + 1) % 2;
+			soundFX.menuMove();
+			this.updateSelectionVisuals();
+			return;
+		}
+		const total = this.getItemCount();
+		if (total <= 1) return;
+		let next = (this.selectedIndex + 1) % total;
+		let tries = 0;
+		while (this.isItemDisabled(next) && tries < total) {
+			next = (next + 1) % total;
+			tries++;
+		}
+		if (!this.isItemDisabled(next)) {
+			this.selectedIndex = next;
+			soundFX.menuMove();
+			this.updateSelectionVisuals();
+		}
+	}
+
+	private startSession(mode: SessionMode): void {
+		this.enterGridPopupOpen = false;
+		this.activeSessionMode = mode;
+		this.close(true);
+		const startMode = mode === 'private' ? this.callbacks.onStartPrivate : this.callbacks.onJoinPublic;
+		if (this.callbacks.onStartSession) {
+			this.callbacks.onStartSession(mode);
+		} else if (startMode) {
+			startMode();
+		} else if (this.callbacks.onNewGame) {
+			this.callbacks.onNewGame();
+		}
+	}
+
+	public selectCurrent(): void {
+		if (this.enterGridPopupOpen) {
+			soundFX.menuSelect();
+			const choice = edition.sessionChoices[this.enterGridPopupIndex];
+			if (choice) {
+				this.startSession(choice.mode);
+			} else {
+				// CANCEL
+				this.closeEnterGridPopup();
+			}
+			return;
+		}
+
+		if (this.leaveConfirmPopupOpen) {
+			if (this.leaveConfirmPopupIndex === 0) {
+				// CONFIRM: End Session / Leave Session
+				soundFX.menuSelect();
+				this.leaveConfirmPopupOpen = false;
+				this.activeSessionMode = null;
+				this.sessionPlayerCount = 0;
+				this.sessionBotCount = 0;
+				this.spectating = false;
+				this.spectatedName = '';
+				this.selectedIndex = 0;
+				this.renderDOM();
+				if (this.callbacks.onLeaveSession) {
+					this.callbacks.onLeaveSession();
+				}
+			} else {
+				// CANCEL
+				this.closeLeaveConfirmPopup();
+			}
+			return;
+		}
+
+		if (this.isItemDisabled(this.selectedIndex)) {
+			return;
+		}
+
+		const isBackItem =
+			this.viewMode === 'LEADERBOARD' ||
+			this.viewMode === 'CONTROLS' ||
+			(this.viewMode === 'OPTIONS' && this.selectedIndex === 8) ||
+			(this.viewMode === 'GRAPHICS_AUDIO' && this.selectedIndex === 6) ||
+			(this.viewMode === 'ADD_VECTOR' && this.selectedIndex === 11);
+		if (!isBackItem) {
+			soundFX.menuSelect();
+		}
+		if (this.viewMode === 'MAIN') {
+			const item = this.getMainMenuItems()[this.selectedIndex];
+			if (!item) return;
+			switch (item.id) {
+				case 'end_session':
+					this.openLeaveConfirmPopup();
+					break;
+				case 'add_cpu':
+					this.openAddVector();
+					break;
+				case 'remove_cpu':
+					if (this.callbacks.onRemoveVector) {
+						this.callbacks.onRemoveVector();
+					}
+					break;
+				case 'spectate':
+					this.close(true);
+					if (this.callbacks.onToggleSpectate) {
+						this.callbacks.onToggleSpectate();
+					}
+					break;
+				case 'enter_grid':
+					if (edition.sessionChoices.length === 1) {
+						this.startSession(edition.sessionChoices[0].mode);
+					} else {
+						this.openEnterGridPopup();
+					}
+					break;
+				case 'options':
+					this.openOptions();
+					break;
+				case 'graphics_audio':
+					this.openGraphicsAudio();
+					break;
+				case 'leaderboard':
+					this.openLeaderboard();
+					break;
+				case 'controls':
+					if (this.isControlsAvailable()) {
+						this.openControls();
+					}
+					break;
+			}
+		} else if (this.viewMode === 'CONTROLS') {
+			if (this.selectedIndex === 0) {
+				this.backToMain();
+			}
+		} else if (this.viewMode === 'LEADERBOARD') {
+			// LEADERBOARD view: 0 = Back
+			if (this.selectedIndex === 0) {
+				this.backToMain();
+			}
+		} else if (this.viewMode === 'GRAPHICS_AUDIO') {
+			// GRAPHICS & AUDIO view:
+			// 0 = Bloom (toggle ON/OFF)
+			// 1 = Reflections (toggle ON/OFF)
+			// 2 = Music Track (cycle Chill / Energy)
+			// 3 = Music Volume (toggle mute)
+			// 4 = Sound FX Volume (toggle mute)
+			// 5 = Engine Sound (toggle ON/OFF)
+			// 6 = Back
+			if (this.selectedIndex === 0) {
+				this.toggleBloom();
+			} else if (this.selectedIndex === 1) {
+				this.toggleReflections();
+			} else if (this.selectedIndex === 2) {
+				this.toggleMusicTrack();
+			} else if (this.selectedIndex === 3 || this.selectedIndex === 4) {
+				this.toggleMute(this.selectedIndex - 3);
+			} else if (this.selectedIndex === 5) {
+				this.toggleEngineSound();
+			} else if (this.selectedIndex === 6) {
+				this.backToMain();
+			}
+		} else if (this.viewMode === 'OPTIONS') {
+			// OPTIONS view:
+			// 0 = Player Name, 1 = Vehicle, 2 = Play Style, 3..7 = Colors, 8 = Back
+			if (this.selectedIndex === 0) {
+				const inputEl = document.getElementById('player-name-input') as HTMLInputElement | null;
+				if (inputEl) {
+					inputEl.focus();
+					inputEl.select();
+				}
+			} else if (this.selectedIndex === 1) {
+				this.cycleVehicle(1);
+			} else if (this.selectedIndex === 2) {
+				this.cyclePlayStyle(1);
+			} else if (this.selectedIndex >= 3 && this.selectedIndex <= 7) {
+				const colorIdx = this.selectedIndex - 3;
+				const colorHex = VEHICLE_COLORS[colorIdx].hex;
+				if (this.isColorLockedByOther(colorHex)) {
+					return;
+				}
+				const prevHex = this.getActiveColorHex();
+				if (this.playerName && this.lockedColors[prevHex] === this.playerName) {
+					delete this.lockedColors[prevHex];
+				}
+				this.activeColorIndex = colorIdx;
+				if (this.playerName) {
+					this.lockedColors[colorHex] = this.playerName;
+				}
+				this.savePersistedColor(colorHex);
+				this.updateActiveColorVisuals();
+				if (this.callbacks.onColorSelect) {
+					this.callbacks.onColorSelect(colorHex);
+				}
+			} else if (this.selectedIndex === 8) {
+				this.backToMain();
+			}
+		} else if (this.viewMode === 'ADD_VECTOR') {
+			// 0 = Name (disabled), 1 = Vehicle, 2 = Speed (disabled), 3 = Play Style (disabled), 4 = AUTO color, 5..9 = Colors, 10 = Add CPU, 11 = Cancel
+			if (this.selectedIndex === 1) {
+				this.cycleVectorVehicle(1);
+			} else if (this.selectedIndex === 4) {
+				this.vectorColorIndex = -1;
+				this.updateActiveVectorColorVisuals();
+			} else if (this.selectedIndex >= 5 && this.selectedIndex <= 9) {
+				const colorIdx = this.selectedIndex - 5;
+				const colorHex = VEHICLE_COLORS[colorIdx].hex;
+				if (!this.isColorLockedForVector(colorHex)) {
+					this.vectorColorIndex = colorIdx;
+					this.updateActiveVectorColorVisuals();
+				}
+			} else if (this.selectedIndex === 10) {
+				this.confirmAddVector();
+			} else if (this.selectedIndex === 11) {
+				this.backToMain();
+			}
+		}
+	}
+
+	public update(keyInput: Keyboard): void {
+		if (!this.active) return;
+
+		// Menu navigation: Arrow keys ONLY
+		if (keyInput.toggled(DIK_UP)) {
+			this.navigateUp();
+		} else if (keyInput.toggled(DIK_DOWN)) {
+			this.navigateDown();
+		} else if (keyInput.toggled(DIK_LEFT)) {
+			if (this.leaveConfirmPopupOpen) {
+				this.leaveConfirmPopupIndex = (this.leaveConfirmPopupIndex - 1 + 2) % 2;
+				soundFX.menuMove();
+				this.updateSelectionVisuals();
+			} else if (this.viewMode === 'GRAPHICS_AUDIO') {
+				if (this.selectedIndex === 0) {
+					this.toggleBloom();
+				} else if (this.selectedIndex === 1) {
+					this.toggleReflections();
+				} else if (this.selectedIndex === 2) {
+					this.cycleMusicTrack(-1);
+				} else if (this.selectedIndex === 3 || this.selectedIndex === 4) {
+					this.adjustVolume(this.selectedIndex - 3, -1);
+				} else if (this.selectedIndex === 5) {
+					this.toggleEngineSound();
+				}
+			} else if (this.viewMode === 'OPTIONS' && this.selectedIndex !== 0) {
+				if (this.selectedIndex === 1) {
+					this.cycleVehicle(-1);
+				} else if (this.selectedIndex === 2) {
+					this.cyclePlayStyle(-1);
+				} else {
+					this.navigateUp();
+				}
+			} else if (this.viewMode === 'ADD_VECTOR' && this.selectedIndex !== 0) {
+				if (this.selectedIndex === 1) {
+					this.cycleVectorVehicle(-1);
+				} else {
+					this.navigateUp();
+				}
+			}
+		} else if (keyInput.toggled(DIK_RIGHT)) {
+			if (this.leaveConfirmPopupOpen) {
+				this.leaveConfirmPopupIndex = (this.leaveConfirmPopupIndex + 1) % 2;
+				soundFX.menuMove();
+				this.updateSelectionVisuals();
+			} else if (this.viewMode === 'GRAPHICS_AUDIO') {
+				if (this.selectedIndex === 0) {
+					this.toggleBloom();
+				} else if (this.selectedIndex === 1) {
+					this.toggleReflections();
+				} else if (this.selectedIndex === 2) {
+					this.cycleMusicTrack(1);
+				} else if (this.selectedIndex === 3 || this.selectedIndex === 4) {
+					this.adjustVolume(this.selectedIndex - 3, 1);
+				} else if (this.selectedIndex === 5) {
+					this.toggleEngineSound();
+				}
+			} else if (this.viewMode === 'OPTIONS' && this.selectedIndex !== 0) {
+				if (this.selectedIndex === 1) {
+					this.cycleVehicle(1);
+				} else if (this.selectedIndex === 2) {
+					this.cyclePlayStyle(1);
+				} else {
+					this.navigateDown();
+				}
+			} else if (this.viewMode === 'ADD_VECTOR' && this.selectedIndex !== 0) {
+				if (this.selectedIndex === 1) {
+					this.cycleVectorVehicle(1);
+				} else {
+					this.navigateDown();
+				}
+			}
+		}
+
+		// Selection: Enter or Space (also Gamepad A button)
+		if (keyInput.toggled(DIK_RETURN) || keyInput.toggled(DIK_SPACE)) {
+			this.selectCurrent();
+		}
+	}
+
+	private updateSelectionVisuals(): void {
+		if (this.enterGridPopupOpen) {
+			for (let i = 0; i < ENTER_GRID_ITEM_COUNT; i++) {
+				const el = document.getElementById(`eg-opt-${i}`);
+				if (!el) continue;
+				const cursor = el.querySelector('.neon-cursor');
+				if (i === this.enterGridPopupIndex) {
+					el.classList.add('selected');
+					if (cursor) cursor.textContent = '▶ ';
+				} else {
+					el.classList.remove('selected');
+					if (cursor) cursor.textContent = '   ';
+				}
+			}
+			return;
+		}
+		if (this.leaveConfirmPopupOpen) {
+			for (let i = 0; i < 2; i++) {
+				const el = document.getElementById(`lc-opt-${i}`);
+				if (!el) continue;
+				const cursor = el.querySelector('.neon-cursor');
+				if (i === this.leaveConfirmPopupIndex) {
+					el.classList.add('selected');
+					if (cursor) cursor.textContent = '▶ ';
+				} else {
+					el.classList.remove('selected');
+					if (cursor) cursor.textContent = '   ';
+				}
+			}
+			return;
+		}
+		for (let i = 0; i < this.optElements.length; i++) {
+			const el = this.optElements[i];
+			if (!el) continue;
+			const cursor = el.querySelector('.neon-cursor');
+			if (i === this.selectedIndex && !this.isItemDisabled(i)) {
+				el.classList.add('selected');
+				if (cursor) cursor.textContent = '▶ ';
+			} else {
+				el.classList.remove('selected');
+				if (cursor) cursor.textContent = '   ';
+			}
+		}
+	}
+
+	private updateActiveColorVisuals(): void {
+		for (let i = 0; i < 5; i++) {
+			const el = document.getElementById(`color-opt-${i}`);
+			if (!el) continue;
+			const color = VEHICLE_COLORS[i];
+			const isSelf = i === this.activeColorIndex;
+			const isOther = this.isColorLockedByOther(color.hex);
+			const lockerName = isSelf ? ((this.playerName && this.playerName.trim()) || 'PLAYER 1') : (isOther ? this.lockedColors[color.hex] : '');
+
+			if (isSelf) {
+				el.classList.add('active-color');
+			} else {
+				el.classList.remove('active-color');
+			}
+
+			if (isOther) {
+				el.classList.add('color-locked');
+			} else {
+				el.classList.remove('color-locked');
+			}
+
+			const badgeEl = el.querySelector('.color-locked-badge') as HTMLElement | null;
+			if (badgeEl) {
+				badgeEl.textContent = lockerName || '';
+				badgeEl.style.color = color.css;
+				badgeEl.style.textShadow = `0 0 4px ${color.css}, 0 0 10px ${color.css}`;
+			}
+		}
+	}
+
+	private renderDOM(): void {
+		if (!this.overlayElem) return;
+
+		if (this.viewMode === 'MAIN') {
+			const mainItems = this.getMainMenuItems();
+
+			const itemsHtml = mainItems
+				.map((item, idx) => {
+					const dis = item.disabled;
+					return `<li id="menu-opt-${idx}" class="neon-item ${dis ? 'disabled' : ''}"><span class="neon-cursor">   </span>${item.label}</li>`;
+				})
+				.join('');
+
+			const confirmTitle = this.activeSessionMode === 'private' ? 'END SESSION?' : 'LEAVE SESSION?';
+			const choicesHtml = edition.sessionChoices
+				.map(
+					(choice, idx) =>
+						`<li id="eg-opt-${idx}" class="neon-item"><span class="neon-cursor">   </span>${choice.label}</li>`
+				)
+				.join('');
+			const popupHtml = this.enterGridPopupOpen
+				? `
+					<div id="enter-grid-modal" class="modal-overlay">
+						<div class="menu-card enter-grid-card">
+							<h2 class="neon-section-title" style="font-size: 26px; margin-bottom: 14px;">ENTER GRID</h2>
+							<ul class="menu-list">
+								${choicesHtml}
+								<li id="eg-opt-${edition.sessionChoices.length}" class="neon-item menu-back-item"><span class="neon-cursor">   </span>CANCEL</li>
+							</ul>
+						</div>
+					</div>
+				`
+				: this.leaveConfirmPopupOpen
+				? `
+					<div id="leave-confirm-modal" class="modal-overlay">
+						<div class="menu-card enter-grid-card">
+							<h2 class="neon-section-title" style="font-size: 26px; margin-bottom: 14px;">${confirmTitle}</h2>
+							<ul class="menu-list">
+								<li id="lc-opt-0" class="neon-item"><span class="neon-cursor">   </span>CONFIRM</li>
+								<li id="lc-opt-1" class="neon-item menu-back-item"><span class="neon-cursor">   </span>CANCEL</li>
+							</ul>
+						</div>
+					</div>
+				`
+				: '';
+
+			const escapedNotice = this.menuNotice
+				? this.menuNotice
+						.replace(/&/g, '&amp;')
+						.replace(/</g, '&lt;')
+						.replace(/>/g, '&gt;')
+				: '';
+			const noticeHtml = escapedNotice
+				? `<div id="menu-notice" style="margin: -6px 0 14px; padding: 8px 14px; border-radius: 6px; border: 1px solid rgba(255, 90, 120, 0.55); background: rgba(255, 40, 80, 0.14); color: #ff9ab0; font-size: 13px; letter-spacing: 0.08em; text-transform: uppercase; text-align: center;">${escapedNotice}</div>`
+				: '';
+
+			this.overlayElem.innerHTML = `
+				<div class="menu-card">
+					<h1 class="neon-title">VECTOR.RUSH</h1>
+					${noticeHtml}
+					<ul class="menu-list">
+						${itemsHtml}
+					</ul>
+				</div>
+				${popupHtml}
+			`;
+
+			if (this.enterGridPopupOpen) {
+				const egElements = this.overlayElem.querySelectorAll<HTMLElement>('#enter-grid-modal .neon-item');
+
+				egElements.forEach((el, index) => {
+					el.addEventListener('mouseenter', () => {
+						if (this.mobileMode) return;
+						if (this.enterGridPopupIndex !== index) soundFX.menuMove();
+						this.enterGridPopupIndex = index;
+						this.updateSelectionVisuals();
+					});
+					el.addEventListener('click', (ev) => {
+						ev.stopPropagation();
+						this.enterGridPopupIndex = index;
+						this.selectCurrent();
+					});
+				});
+
+				const modalBackdrop = this.overlayElem.querySelector('#enter-grid-modal') as HTMLElement | null;
+				if (modalBackdrop) {
+					modalBackdrop.addEventListener('click', (ev) => {
+						if (ev.target === modalBackdrop) {
+							this.closeEnterGridPopup();
+						}
+					});
+				}
+				this.updateSelectionVisuals();
+			} else if (this.leaveConfirmPopupOpen) {
+				const lcElements = [
+					this.overlayElem.querySelector('#lc-opt-0') as HTMLElement,
+					this.overlayElem.querySelector('#lc-opt-1') as HTMLElement
+				].filter(Boolean);
+
+				lcElements.forEach((el, index) => {
+					el.addEventListener('mouseenter', () => {
+						if (this.mobileMode) return;
+						if (this.leaveConfirmPopupIndex !== index) soundFX.menuMove();
+						this.leaveConfirmPopupIndex = index;
+						this.updateSelectionVisuals();
+					});
+					el.addEventListener('click', (ev) => {
+						ev.stopPropagation();
+						this.leaveConfirmPopupIndex = index;
+						this.selectCurrent();
+					});
+				});
+
+				const modalBackdrop = this.overlayElem.querySelector('#leave-confirm-modal') as HTMLElement | null;
+				if (modalBackdrop) {
+					modalBackdrop.addEventListener('click', (ev) => {
+						if (ev.target === modalBackdrop) {
+							this.closeLeaveConfirmPopup();
+						}
+					});
+				}
+				this.updateSelectionVisuals();
+			} else {
+				this.optElements = mainItems
+					.map((_, idx) => this.overlayElem!.querySelector(`#menu-opt-${idx}`) as HTMLElement)
+					.filter(Boolean);
+
+				this.optElements.forEach((el, index) => {
+					el.addEventListener('mouseenter', () => {
+						if (this.mobileMode || this.isItemDisabled(index)) return;
+						if (this.selectedIndex !== index) soundFX.menuMove();
+						this.selectedIndex = index;
+						this.updateSelectionVisuals();
+					});
+					el.addEventListener('click', () => {
+						if (this.isItemDisabled(index)) return;
+						this.selectedIndex = index;
+						this.selectCurrent();
+					});
+				});
+			}
+		} else if (this.viewMode === 'GRAPHICS_AUDIO') {
+			const bloomOn = isBloomEnabled();
+			const reflectionsOn = isReflectionsEnabled();
+			const engineSoundOn = this.isEngineSoundEnabled();
+
+			this.overlayElem.innerHTML = `
+				<div class="menu-card graphics-audio-card">
+					<button id="ga-item-6" type="button" class="menu-back-arrow" aria-label="Back">${MENU_BACK_ARROW_SVG}</button>
+					<h2 class="neon-section-title">GRAPHICS</h2>
+					<ul class="menu-list ga-graphics-list">
+						<li id="ga-item-0" class="neon-item option-row-item">
+							<span class="neon-cursor">   </span>
+							<span class="opt-label">BLOOM:</span>
+							<span class="vol-arrow" data-field="bloom" data-dir="-1">&#9664;</span>
+							<span id="ga-bloom-value" class="opt-value ${bloomOn ? 'toggle-on' : 'toggle-off'}">${bloomOn ? 'ON' : 'OFF'}</span>
+							<span class="vol-arrow" data-field="bloom" data-dir="1">&#9654;</span>
+						</li>
+						<li id="ga-item-1" class="neon-item option-row-item">
+							<span class="neon-cursor">   </span>
+							<span class="opt-label">REFLECTIONS:</span>
+							<span class="vol-arrow" data-field="reflections" data-dir="-1">&#9664;</span>
+							<span id="ga-reflections-value" class="opt-value ${reflectionsOn ? 'toggle-on' : 'toggle-off'}">${reflectionsOn ? 'ON' : 'OFF'}</span>
+							<span class="vol-arrow" data-field="reflections" data-dir="1">&#9654;</span>
+						</li>
+					</ul>
+					<h2 class="neon-section-title audio-section-title">AUDIO</h2>
+					<ul class="menu-list ga-audio-list">
+						<li id="ga-item-2" class="neon-item option-row-item">
+							<span class="neon-cursor">   </span>
+							<span class="opt-label">MUSIC TRACK:</span>
+							<span class="vol-arrow" data-field="music-track" data-dir="-1">&#9664;</span>
+							<span id="ga-track-value" class="opt-value toggle-on">${this.getMusicTrackName().toUpperCase()}</span>
+							<span class="vol-arrow" data-field="music-track" data-dir="1">&#9654;</span>
+						</li>
+						<li id="ga-item-3" class="neon-item option-row-item">
+							<span class="neon-cursor">   </span>
+							<span class="opt-label">MUSIC VOL:</span>
+							<span class="vol-arrow" data-channel="0" data-dir="-1">&#9664;</span>
+							<span id="audio-music-value" class="opt-value vol-value">${this.volumeBarHtml(this.musicStep)}</span>
+							<span class="vol-arrow" data-channel="0" data-dir="1">&#9654;</span>
+						</li>
+						<li id="ga-item-4" class="neon-item option-row-item">
+							<span class="neon-cursor">   </span>
+							<span class="opt-label">SOUND FX:</span>
+							<span class="vol-arrow" data-channel="1" data-dir="-1">&#9664;</span>
+							<span id="audio-sfx-value" class="opt-value vol-value">${this.volumeBarHtml(this.sfxStep)}</span>
+							<span class="vol-arrow" data-channel="1" data-dir="1">&#9654;</span>
+						</li>
+						<li id="ga-item-5" class="neon-item option-row-item">
+							<span class="neon-cursor">   </span>
+							<span class="opt-label">ENGINE SOUND:</span>
+							<span class="vol-arrow" data-field="engine-sound" data-dir="-1">&#9664;</span>
+							<span id="ga-engine-sound-value" class="opt-value ${engineSoundOn ? 'toggle-on' : 'toggle-off'}">${engineSoundOn ? 'ON' : 'OFF'}</span>
+							<span class="vol-arrow" data-field="engine-sound" data-dir="1">&#9654;</span>
+						</li>
+					</ul>
+				</div>
+			`;
+
+			this.optElements = [
+				this.overlayElem.querySelector('#ga-item-0') as HTMLElement,
+				this.overlayElem.querySelector('#ga-item-1') as HTMLElement,
+				this.overlayElem.querySelector('#ga-item-2') as HTMLElement,
+				this.overlayElem.querySelector('#ga-item-3') as HTMLElement,
+				this.overlayElem.querySelector('#ga-item-4') as HTMLElement,
+				this.overlayElem.querySelector('#ga-item-5') as HTMLElement,
+				this.overlayElem.querySelector('#ga-item-6') as HTMLElement
+			].filter(Boolean);
+
+			this.optElements.forEach((el, i) => {
+				el.addEventListener('mouseenter', () => {
+					if (this.mobileMode) return;
+					if (this.selectedIndex !== i) soundFX.menuMove();
+					this.selectedIndex = i;
+					this.updateSelectionVisuals();
+				});
+				el.addEventListener('click', (ev) => {
+					this.selectedIndex = i;
+					this.updateSelectionVisuals();
+					const target = ev.target as HTMLElement | null;
+					const arrow = target ? (target.closest('.vol-arrow') as HTMLElement | null) : null;
+					if (arrow) {
+						if (arrow.dataset.field === 'bloom') {
+							this.toggleBloom();
+						} else if (arrow.dataset.field === 'reflections') {
+							this.toggleReflections();
+						} else if (arrow.dataset.field === 'music-track') {
+							this.cycleMusicTrack(Number(arrow.dataset.dir));
+						} else if (arrow.dataset.field === 'engine-sound') {
+							this.toggleEngineSound();
+						} else if (arrow.dataset.channel !== undefined) {
+							this.adjustVolume(Number(arrow.dataset.channel), Number(arrow.dataset.dir));
+						}
+					} else {
+						this.selectCurrent();
+					}
+				});
+			});
+		} else if (this.viewMode === 'LEADERBOARD') {
+			// LEADERBOARD submenu view
+			const ownTag = getPlayerTag(getOrCreateClientId());
+			let rowsHtml = '';
+			if (!this.leaderboardData || this.leaderboardData.length === 0) {
+				rowsHtml = `<div class="lb-empty">NO HIGH SCORES RECORDED YET</div>`;
+			} else {
+				this.leaderboardData.forEach((entry) => {
+					const dateStr = entry.timestamp ? new Date(entry.timestamp).toISOString().slice(5, 10) : '--';
+					const isSelf = Boolean(entry.playerTag && entry.playerTag === ownTag);
+					const nameClass = isSelf ? 'lb-col-name lb-name-self' : 'lb-col-name lb-name-other';
+					const isGuardian = Boolean(entry.playStyle === 'guardian' || (entry.name && entry.name.includes('[GUARDIAN]')));
+					const isAutoJump = Boolean(entry.playStyle === 'autojump' || (entry.name && entry.name.includes('[AUTO JUMP]')));
+					const cleanName = (entry.name || 'ANONYMOUS').replace(/\s*\[(GUARDIAN|AUTO JUMP)\]/gi, '').trim();
+					const modeLabel = isGuardian ? 'GUARDIAN' : isAutoJump ? 'AUTO JUMP' : 'MANUAL';
+					const modeClass = isGuardian ? 'lb-col-mode lb-mode-guardian' : isAutoJump ? 'lb-col-mode lb-mode-autojump' : 'lb-col-mode lb-mode-manual';
+					rowsHtml += `
+						<div class="lb-row lb-item">
+							<span class="${nameClass}">${cleanName}</span>
+							<span class="${modeClass}">${modeLabel}</span>
+							<span class="lb-col-score">${entry.score.toLocaleString()}</span>
+							<span class="lb-col-date">${dateStr}</span>
+						</div>
+					`;
+				});
+			}
+
+			const leaderboardTitle =
+				this.activeSessionMode === 'private'
+					? edition.text.sessionLeaderboard
+					: 'ALL-TIME LEADERBOARD';
+			this.overlayElem.innerHTML = `
+				<div class="menu-card leaderboard-card">
+					<button id="lb-back-item" type="button" class="menu-back-arrow selected" aria-label="Back">${MENU_BACK_ARROW_SVG}</button>
+					<h1 class="neon-title">${leaderboardTitle}</h1>
+					<div class="leaderboard-table">
+						<div class="lb-row lb-header">
+							<span class="lb-col-name">PILOT</span>
+							<span class="lb-col-mode">MODE</span>
+							<span class="lb-col-score">SCORE</span>
+							<span class="lb-col-date">DATE</span>
+						</div>
+						${rowsHtml}
+					</div>
+				</div>
+			`;
+
+			this.optElements = [
+				this.overlayElem.querySelector('#lb-back-item') as HTMLElement
+			].filter(Boolean);
+
+			this.optElements.forEach((el) => {
+				el.addEventListener('click', () => {
+					this.backToMain();
+				});
+			});
+		} else if (this.viewMode === 'CONTROLS') {
+			this.overlayElem.innerHTML = `
+				<div class="menu-card controls-card">
+					<button id="ctrl-back-item" type="button" class="menu-back-arrow selected" aria-label="Back">${MENU_BACK_ARROW_SVG}</button>
+					<h1 class="neon-title">CONTROLS</h1>
+					<div class="controls-content">
+						<div class="controls-section">
+							<div class="controls-section-title">DRIVING &amp; VEHICLE</div>
+							<div class="controls-table">
+								<div class="ctrl-row ctrl-header">
+									<span class="ctrl-action">ACTION</span>
+									<span class="ctrl-keys">KEYBOARD</span>
+									<span class="ctrl-gamepad">GAMEPAD</span>
+								</div>
+								<div class="ctrl-row">
+									<span class="ctrl-action">Steer (Chase / Drone)</span>
+									<span class="ctrl-keys"><kbd>←</kbd> / <kbd>→</kbd></span>
+									<span class="ctrl-gamepad"><kbd>Left Stick</kbd> / <kbd>D-Pad</kbd></span>
+								</div>
+								<div class="ctrl-row">
+									<span class="ctrl-action">Steer (Overhead View)</span>
+									<span class="ctrl-keys"><kbd>↑</kbd> <kbd>↓</kbd> <kbd>←</kbd> <kbd>→</kbd></span>
+									<span class="ctrl-gamepad"><kbd>Left Stick</kbd> / <kbd>D-Pad</kbd></span>
+								</div>
+								<div class="ctrl-row">
+									<span class="ctrl-action">Accelerate / Speed Up</span>
+									<span class="ctrl-keys"><kbd>↑</kbd> <span class="hold-badge">(Hold)</span></span>
+									<span class="ctrl-gamepad"><kbd>RT</kbd> or <kbd>D-Pad Up</kbd> <span class="hold-badge">(Hold)</span></span>
+								</div>
+								<div class="ctrl-row">
+									<span class="ctrl-action">Brake / Slowdown</span>
+									<span class="ctrl-keys"><kbd>↓</kbd> <span class="hold-badge">(Hold)</span></span>
+									<span class="ctrl-gamepad"><kbd>LT</kbd> or <kbd>D-Pad Down</kbd> <span class="hold-badge">(Hold)</span></span>
+								</div>
+								<div class="ctrl-row">
+									<span class="ctrl-action">Jump / Leap</span>
+									<span class="ctrl-keys"><kbd>Space</kbd></span>
+									<span class="ctrl-gamepad"><kbd>A Button</kbd></span>
+								</div>
+								<div class="ctrl-row">
+									<span class="ctrl-action">Strafe Turn / Jump</span>
+									<span class="ctrl-keys"><kbd>Shift</kbd> <span class="hold-badge">(Hold)</span> + <kbd>←</kbd> / <kbd>→</kbd></span>
+									<span class="ctrl-gamepad"><kbd>X Button</kbd> <span class="hold-badge">(Hold)</span> + <kbd>Turn</kbd></span>
+								</div>
+								<div class="ctrl-row">
+									<span class="ctrl-action">Realtime Rewind</span>
+									<span class="ctrl-keys"><kbd>↓</kbd> <span class="hold-badge">(Hold)</span></span>
+									<span class="ctrl-gamepad"><kbd>LT</kbd> or <kbd>D-Pad Down</kbd> <span class="hold-badge">(Hold)</span></span>
+								</div>
+								<div class="ctrl-row">
+									<span class="ctrl-action">Respawn / Skip Intro</span>
+									<span class="ctrl-keys"><kbd>Space</kbd> or <kbd>Enter</kbd></span>
+									<span class="ctrl-gamepad"><kbd>A Button</kbd></span>
+								</div>
+							</div>
+						</div>
+
+						<div class="controls-section">
+							<div class="controls-section-title">CAMERA &amp; SPECTATING</div>
+							<div class="controls-table">
+								<div class="ctrl-row ctrl-header">
+									<span class="ctrl-action">ACTION</span>
+									<span class="ctrl-keys">KEYBOARD</span>
+									<span class="ctrl-gamepad">GAMEPAD</span>
+								</div>
+								<div class="ctrl-row">
+									<span class="ctrl-action">Cycle Camera Mode</span>
+									<span class="ctrl-keys"><kbd>&lt;</kbd> / <kbd>&gt;</kbd></span>
+									<span class="ctrl-gamepad"><kbd>LB</kbd> / <kbd>RB</kbd></span>
+								</div>
+								<div class="ctrl-row">
+									<span class="ctrl-action">Switch Vector (Spectate)</span>
+									<span class="ctrl-keys"><kbd>←</kbd> / <kbd>→</kbd></span>
+									<span class="ctrl-gamepad"><kbd>D-Pad Left / Right</kbd></span>
+								</div>
+								<div class="ctrl-row">
+									<span class="ctrl-action">Respawn / Drive (Spectate)</span>
+									<span class="ctrl-keys"><kbd>Space</kbd></span>
+									<span class="ctrl-gamepad"><kbd>A Button</kbd></span>
+								</div>
+							</div>
+						</div>
+
+						<div class="controls-section">
+							<div class="controls-section-title">INTERFACE &amp; SYSTEM</div>
+							<div class="controls-table">
+								<div class="ctrl-row ctrl-header">
+									<span class="ctrl-action">ACTION</span>
+									<span class="ctrl-keys">KEYBOARD</span>
+									<span class="ctrl-gamepad">GAMEPAD</span>
+								</div>
+								<div class="ctrl-row">
+									<span class="ctrl-action">Pause / Main Menu</span>
+									<span class="ctrl-keys"><kbd>Esc</kbd></span>
+									<span class="ctrl-gamepad"><kbd>Start</kbd> or <kbd>B Button</kbd></span>
+								</div>
+								<div class="ctrl-row">
+									<span class="ctrl-action">Menu Navigation</span>
+									<span class="ctrl-keys"><kbd>↑</kbd> <kbd>↓</kbd> <kbd>←</kbd> <kbd>→</kbd></span>
+									<span class="ctrl-gamepad"><kbd>D-Pad</kbd> / <kbd>Left Stick</kbd></span>
+								</div>
+								<div class="ctrl-row">
+									<span class="ctrl-action">Menu Select / Confirm</span>
+									<span class="ctrl-keys"><kbd>Enter</kbd> or <kbd>Space</kbd></span>
+									<span class="ctrl-gamepad"><kbd>A Button</kbd></span>
+								</div>
+								<div class="ctrl-row">
+									<span class="ctrl-action">Menu Back / Close</span>
+									<span class="ctrl-keys"><kbd>Esc</kbd></span>
+									<span class="ctrl-gamepad"><kbd>B Button</kbd></span>
+								</div>
+								<div class="ctrl-row">
+									<span class="ctrl-action">In-Game Chat</span>
+									<span class="ctrl-keys"><kbd>Enter</kbd></span>
+									<span class="ctrl-gamepad">—</span>
+								</div>
+								<div class="ctrl-row">
+									<span class="ctrl-action">Toggle Fullscreen</span>
+									<span class="ctrl-keys"><kbd>F11</kbd> or <kbd>Alt</kbd> + <kbd>Enter</kbd></span>
+									<span class="ctrl-gamepad">—</span>
+								</div>
+								<div class="ctrl-row">
+									<span class="ctrl-action">Toggle FPS Display</span>
+									<span class="ctrl-keys"><kbd>F</kbd></span>
+									<span class="ctrl-gamepad">—</span>
+								</div>
+								<div class="ctrl-row">
+									<span class="ctrl-action">Capture Screenshot</span>
+									<span class="ctrl-keys"><kbd>S</kbd></span>
+									<span class="ctrl-gamepad">—</span>
+								</div>
+							</div>
+						</div>
+					</div>
+				</div>
+			`;
+
+			this.optElements = [
+				this.overlayElem.querySelector('#ctrl-back-item') as HTMLElement
+			].filter(Boolean);
+
+			this.optElements.forEach((el) => {
+				el.addEventListener('mouseenter', () => {
+					if (this.selectedIndex !== 0) soundFX.menuMove();
+					this.selectedIndex = 0;
+					this.updateSelectionVisuals();
+				});
+				el.addEventListener('click', () => {
+					this.backToMain();
+				});
+			});
+		} else if (this.viewMode === 'OPTIONS') {
+			// OPTIONS view
+			let itemsHtml = `
+				<li id="opt-item-0" class="neon-item option-row-item">
+					<span class="neon-cursor">   </span>
+					<span class="opt-label">NAME:</span>
+					<input id="player-name-input" class="neon-text-input" type="text" maxlength="16" value="${this.playerName}" autocomplete="off" spellcheck="false" />
+				</li>
+				<li id="opt-item-1" class="neon-item option-row-item">
+					<span class="neon-cursor">   </span>
+					<span class="opt-label">VEHICLE:</span>
+					<span class="opt-value" id="opt-vehicle-val"><span class="vol-arrow" data-opt-field="vehicle" data-dir="-1">&#9664;</span> <span id="opt-vehicle-text">${this.getVehicleDisplayName(this.getActiveVehicle())}</span> <span class="vol-arrow" data-opt-field="vehicle" data-dir="1">&#9654;</span></span>
+				</li>
+				<li id="opt-speed-info" class="neon-item option-row-item speed-info-row">
+					<span class="neon-cursor">   </span>
+					<span class="opt-label">SPEED:</span>
+					<span class="opt-value" id="opt-speed-val"><span class="vol-arrow vol-arrow-spacer" aria-hidden="true">&#9664;</span> <span id="opt-speed-text">${this.getSpeedDisplayName(this.getActiveSpeed())}</span> <span class="vol-arrow vol-arrow-spacer" aria-hidden="true">&#9654;</span></span>
+				</li>
+				<li id="opt-item-2" class="neon-item option-row-item">
+					<span class="neon-cursor">   </span>
+					<span class="opt-label">PLAY STYLE:</span>
+					<span class="opt-value" id="opt-playstyle-val"><span class="vol-arrow" data-opt-field="playstyle" data-dir="-1">&#9664;</span> <span id="opt-playstyle-text">${this.activePlayStyle}</span> <span class="vol-arrow" data-opt-field="playstyle" data-dir="1">&#9654;</span></span>
+				</li>
+			`;
+
+			VEHICLE_COLORS.forEach((color, i) => {
+				const isSelf = i === this.activeColorIndex;
+				const isOther = this.isColorLockedByOther(color.hex);
+				const lockerName = isSelf ? ((this.playerName && this.playerName.trim()) || 'PLAYER 1') : (isOther ? this.lockedColors[color.hex] : '');
+				const optIdx = 3 + i;
+				itemsHtml += `
+					<li id="color-opt-${i}" data-opt-index="${optIdx}" class="neon-item color-item ${isSelf ? 'active-color' : ''} ${isOther ? 'color-locked' : ''}">
+						<span class="neon-cursor">   </span>
+						<span class="color-swatch" style="background-color: ${color.css}; box-shadow: 0 0 10px ${color.css};"></span>
+						<span class="color-name">${color.name}</span>
+						<span class="color-locked-badge" style="color: ${color.css}; text-shadow: 0 0 4px ${color.css}, 0 0 10px ${color.css};">${lockerName || ''}</span>
+						<span class="color-check">&#10003;</span>
+					</li>
+				`;
+			});
+
+			this.overlayElem.innerHTML = `
+				<div class="menu-card options-card">
+					<button id="opt-item-8" type="button" class="menu-back-arrow" aria-label="Back">${MENU_BACK_ARROW_SVG}</button>
+					<h1 class="neon-title">OPTIONS</h1>
+					<ul class="menu-list">
+						${itemsHtml}
+					</ul>
+				</div>
+			`;
+
+			this.optElements = [
+				this.overlayElem.querySelector('#opt-item-0') as HTMLElement,
+				this.overlayElem.querySelector('#opt-item-1') as HTMLElement,
+				this.overlayElem.querySelector('#opt-item-2') as HTMLElement,
+				this.overlayElem.querySelector('#color-opt-0') as HTMLElement,
+				this.overlayElem.querySelector('#color-opt-1') as HTMLElement,
+				this.overlayElem.querySelector('#color-opt-2') as HTMLElement,
+				this.overlayElem.querySelector('#color-opt-3') as HTMLElement,
+				this.overlayElem.querySelector('#color-opt-4') as HTMLElement,
+				this.overlayElem.querySelector('#opt-item-8') as HTMLElement
+			].filter(Boolean);
+
+			this.optElements.forEach((el, i) => {
+				el.addEventListener('mouseenter', () => {
+					if (this.mobileMode) return;
+					if (this.selectedIndex !== i) soundFX.menuMove();
+					this.selectedIndex = i;
+					this.updateSelectionVisuals();
+				});
+				el.addEventListener('click', (ev) => {
+					this.selectedIndex = i;
+					this.updateSelectionVisuals();
+					const target = ev.target as HTMLElement | null;
+					if (target?.id === 'player-name-input') {
+						return;
+					}
+					const arrow = target ? (target.closest('.vol-arrow') as HTMLElement | null) : null;
+					if (arrow && arrow.dataset.optField) {
+						const dir = Number(arrow.dataset.dir) || 1;
+						if (arrow.dataset.optField === 'vehicle') {
+							this.cycleVehicle(dir);
+						} else if (arrow.dataset.optField === 'playstyle') {
+							this.cyclePlayStyle(dir);
+						}
+						return;
+					}
+					this.selectCurrent();
+				});
+			});
+
+			const nameInput = this.overlayElem.querySelector('#player-name-input') as HTMLInputElement | null;
+			if (nameInput) {
+				nameInput.addEventListener('input', () => {
+					const cleaned = nameInput.value.replace(/[^\w\s\-_.]/g, '').slice(0, 16).toUpperCase();
+					if (nameInput.value !== cleaned) {
+						nameInput.value = cleaned;
+					}
+				});
+				nameInput.addEventListener('blur', () => {
+					this.commitNameInputIfPresent(false);
+				});
+				nameInput.addEventListener('keydown', (e: KeyboardEvent) => {
+					if (e.key === 'Enter') {
+						e.preventDefault();
+						e.stopPropagation();
+						this.setPlayerName(nameInput.value, true);
+						nameInput.blur();
+						if (this.canvas) this.canvas.focus();
+					} else if (e.key === 'Escape') {
+						e.preventDefault();
+						e.stopPropagation();
+						nameInput.value = this.playerName;
+						nameInput.blur();
+						if (this.canvas) this.canvas.focus();
+					} else if (e.key === 'ArrowDown') {
+						e.preventDefault();
+						e.stopPropagation();
+						this.navigateDown();
+						if (this.canvas) this.canvas.focus();
+					} else if (e.key === 'ArrowUp') {
+						e.preventDefault();
+						e.stopPropagation();
+						this.navigateUp();
+						if (this.canvas) this.canvas.focus();
+					}
+				});
+			}
+		} else if (this.viewMode === 'ADD_VECTOR') {
+			this.vectorName = this.getNextCpuName();
+			let itemsHtml = `
+				<li id="vector-opt-item-0" class="neon-item option-row-item disabled">
+					<span class="neon-cursor">   </span>
+					<span class="opt-label">NAME:</span>
+					<span class="opt-value" id="vector-name-val" style="color: #556677; text-shadow: none;">${this.vectorName}</span>
+				</li>
+				<li id="vector-opt-item-1" class="neon-item option-row-item">
+					<span class="neon-cursor">   </span>
+					<span class="opt-label">VEHICLE:</span>
+					<span class="opt-value" id="vector-opt-vehicle-val"><span class="vol-arrow" data-veh-dir="-1">&#9664;</span> <span id="vector-vehicle-text">${this.getVectorVehicleDisplayName()}</span> <span class="vol-arrow" data-veh-dir="1">&#9654;</span></span>
+				</li>
+				<li id="vector-opt-item-2" class="neon-item option-row-item disabled speed-info-row">
+					<span class="neon-cursor">   </span>
+					<span class="opt-label">SPEED:</span>
+					<span class="opt-value" id="vector-opt-speed-val"><span class="vol-arrow vol-arrow-spacer" aria-hidden="true">&#9664;</span> <span id="vector-speed-text">${this.getSpeedDisplayName(getVehicleSpeedTier(VECTOR_VEHICLE_OPTIONS[this.vectorVehicleIndex]))}</span> <span class="vol-arrow vol-arrow-spacer" aria-hidden="true">&#9654;</span></span>
+				</li>
+				<li id="vector-opt-item-3" class="neon-item option-row-item disabled">
+					<span class="neon-cursor">   </span>
+					<span class="opt-label">PLAY STYLE:</span>
+					<span class="opt-value" id="vector-opt-playstyle-val" style="color: #556677; text-shadow: none;">◀ MANUAL ▶</span>
+				</li>
+				<li id="vector-color-opt-auto" data-opt-index="4" class="neon-item color-item ${this.vectorColorIndex === -1 ? 'active-color' : ''}">
+					<span class="neon-cursor">   </span>
+					<span class="color-swatch" style="background: linear-gradient(135deg, #00f0ff, #ff00ea); box-shadow: 0 0 10px rgba(0, 240, 255, 0.6);"></span>
+					<span class="color-name">AUTO</span>
+					<span class="color-locked-badge"></span>
+					<span class="color-check">&#10003;</span>
+				</li>
+			`;
+
+			VEHICLE_COLORS.forEach((color, i) => {
+				const isActive = this.vectorColorIndex === i;
+				const lockedBy = this.getColorLockerForVector(color.hex);
+				const isLocked = Boolean(lockedBy);
+				const optIdx = 5 + i;
+				itemsHtml += `
+					<li id="vector-color-opt-${i}" data-opt-index="${optIdx}" class="neon-item color-item ${isActive ? 'active-color' : ''} ${isLocked ? 'color-locked disabled' : ''}">
+						<span class="neon-cursor">   </span>
+						<span class="color-swatch" style="background-color: ${color.css}; box-shadow: 0 0 10px ${color.css};"></span>
+						<span class="color-name">${color.name}</span>
+						<span class="color-locked-badge" style="color: ${color.css}; text-shadow: 0 0 4px ${color.css}, 0 0 10px ${color.css};">${lockedBy || ''}</span>
+						<span class="color-check">&#10003;</span>
+					</li>
+				`;
+			});
+
+			itemsHtml += `
+				<li id="vector-btn-add" class="neon-item vector-add-btn">
+					<span class="neon-cursor">   </span>ADD CPU
+				</li>
+			`;
+
+			this.overlayElem.innerHTML = `
+				<div class="menu-card options-card add-vector-card">
+					<button id="vector-btn-cancel" type="button" class="menu-back-arrow" aria-label="Back">${MENU_BACK_ARROW_SVG}</button>
+					<h1 class="neon-title">ADD CPU</h1>
+					<ul class="menu-list">
+						${itemsHtml}
+					</ul>
+				</div>
+			`;
+
+			this.optElements = [
+				this.overlayElem.querySelector('#vector-opt-item-0') as HTMLElement,
+				this.overlayElem.querySelector('#vector-opt-item-1') as HTMLElement,
+				this.overlayElem.querySelector('#vector-opt-item-2') as HTMLElement,
+				this.overlayElem.querySelector('#vector-opt-item-3') as HTMLElement,
+				this.overlayElem.querySelector('#vector-color-opt-auto') as HTMLElement,
+				this.overlayElem.querySelector('#vector-color-opt-0') as HTMLElement,
+				this.overlayElem.querySelector('#vector-color-opt-1') as HTMLElement,
+				this.overlayElem.querySelector('#vector-color-opt-2') as HTMLElement,
+				this.overlayElem.querySelector('#vector-color-opt-3') as HTMLElement,
+				this.overlayElem.querySelector('#vector-color-opt-4') as HTMLElement,
+				this.overlayElem.querySelector('#vector-btn-add') as HTMLElement,
+				this.overlayElem.querySelector('#vector-btn-cancel') as HTMLElement
+			].filter(Boolean);
+
+			this.optElements.forEach((el, i) => {
+				el.addEventListener('mouseenter', () => {
+					if (this.mobileMode || this.isItemDisabled(i)) return;
+					if (this.selectedIndex !== i) soundFX.menuMove();
+					this.selectedIndex = i;
+					this.updateSelectionVisuals();
+				});
+				el.addEventListener('click', (ev) => {
+					if (this.isItemDisabled(i)) return;
+					this.selectedIndex = i;
+					this.updateSelectionVisuals();
+					const target = ev.target as HTMLElement | null;
+					const arrow = target ? (target.closest('.vol-arrow') as HTMLElement | null) : null;
+					if (arrow) {
+						if (arrow.dataset.vehDir) {
+							this.cycleVectorVehicle(Number(arrow.dataset.vehDir));
+						}
+					} else {
+						this.selectCurrent();
+					}
+				});
+			});
+		}
+
+		this.updateSelectionVisuals();
+	}
+}

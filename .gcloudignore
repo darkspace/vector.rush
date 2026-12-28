@@ -1,0 +1,36 @@
+# .gcloudignore
+# Cloud Run runs the authoritative simulation + WebSocket + /api server only.
+# Static frontend assets (`public/`) are deployed globally to Firebase Hosting CDN.
+
+.gcloudignore
+.git
+.gitignore
+
+# Dependencies & generated outputs (server is compiled cleanly via `npm run gcp-build`)
+node_modules/
+dist/
+public/
+public-standalone/
+
+# Client code & media assets (hosted on Firebase Hosting CDN, not needed in Cloud Run container)
+assets/
+src/client/
+src/local/
+src/test/
+src/libs/
+src/index.html
+tsconfig.client.json
+tsconfig.test.json
+vite.config.ts
+regions.json
+
+# Local runtime data (avoid overwriting production leaderboard with local scores)
+data/
+
+# Development, test, and deployment scripts not needed at runtime
+scratch/
+scripts/
+Makefile
+deploy-lan.sh
+deploy-cloudrun.sh
+*.log

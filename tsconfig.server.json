@@ -1,0 +1,14 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "rootDir": "./src",
+    "outDir": "./dist",
+    "sourceMap": true,
+    "allowJs": true
+  },
+  "include": [
+    "src/server/**/*.ts",
+    "src/sim/**/*.ts",
+    "src/shared/**/*.ts"
+  ]
+}

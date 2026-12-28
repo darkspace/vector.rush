@@ -1,0 +1,23 @@
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "ES2022",
+    "moduleResolution": "bundler",
+    "lib": ["ES2022", "DOM"],
+    "strict": true,
+    "esModuleInterop": true,
+    "skipLibCheck": true,
+    "forceConsistentCasingInFileNames": true,
+    "rootDir": "./src",
+    "outDir": "./dist",
+    "sourceMap": true,
+    "verbatimModuleSyntax": true
+  },
+  "include": [
+    "src/client/**/*.ts",
+    "src/server/**/*.ts",
+    "src/sim/**/*.ts",
+    "src/local/**/*.ts",
+    "src/shared/**/*.ts"
+  ]
+}

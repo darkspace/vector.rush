@@ -1,0 +1,10 @@
+{
+  "regions": [
+    {
+      "id": "na",
+      "name": "North America",
+      "gcpRegion": "us-central1",
+      "url": "https://vector-rush-253905910663.us-central1.run.app"
+    }
+  ]
+}

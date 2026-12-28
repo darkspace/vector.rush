@@ -1,0 +1,16 @@
+# Dependencies
+node_modules/
+
+# Generated build outputs
+dist/
+public/
+public-standalone/
+
+# Local runtime state & scratch files
+data/
+scratch/
+
+# Logs & editor/OS files
+*.log
+.DS_Store
+Thumbs.db
