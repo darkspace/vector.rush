@@ -8,6 +8,8 @@ export interface GameEdition {
 	sessionChoices: readonly { mode: SessionMode; label: string }[];
 	/** Whether `?room=CODE` in the page address joins that private room. */
 	hasRoomLinks: boolean;
+	/** Whether players on desktop get the chat, which also takes the /commands. */
+	hasChat: boolean;
 	text: {
 		/** Chat message when the player starts a session of their own. */
 		sessionStarted: string;

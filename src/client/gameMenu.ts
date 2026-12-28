@@ -2211,11 +2211,11 @@ export class GameMenu {
 									<span class="ctrl-keys"><kbd>Esc</kbd></span>
 									<span class="ctrl-gamepad"><kbd>B Button</kbd></span>
 								</div>
-								<div class="ctrl-row">
+								${edition.hasChat ? `<div class="ctrl-row">
 									<span class="ctrl-action">In-Game Chat</span>
 									<span class="ctrl-keys"><kbd>Enter</kbd></span>
 									<span class="ctrl-gamepad">—</span>
-								</div>
+								</div>` : ''}
 								<div class="ctrl-row">
 									<span class="ctrl-action">Toggle Fullscreen</span>
 									<span class="ctrl-keys"><kbd>F11</kbd> or <kbd>Alt</kbd> + <kbd>Enter</kbd></span>

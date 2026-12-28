@@ -13,6 +13,7 @@ export const edition: GameEdition = {
 		{ mode: 'public', label: 'JOIN PUBLIC SESSION' }
 	],
 	hasRoomLinks: true,
+	hasChat: true,
 	text: {
 		sessionStarted: 'Started Private Session',
 		sessionLeaderboard: 'PRIVATE ROOM LEADERBOARD',

@@ -313,6 +313,7 @@ export async function main(): Promise<number> {
 	updateCompassObjective();
 
 	const chatHud = new ChatHUD();
+	const chatAvailable = edition.hasChat && !mobileDevice;
 	chatHud.init('canvas-container', (text: string) => {
 		netClient.sendChat(text);
 	});
@@ -1085,7 +1086,7 @@ export async function main(): Promise<number> {
 			neonCity.setCityPickupsVisible(true);
 
 			compassHud.setVisible(true);
-			chatHud.setVisible(!mobileDevice);
+			chatHud.setVisible(chatAvailable);
 			chatHud.clear();
 
 			if (Array.isArray(msg.leaderboard)) {
@@ -1444,7 +1445,7 @@ export async function main(): Promise<number> {
 			if (appState !== APP_STATE.IN_GAME || isLeavingMatch) return;
 			sessionSummaryHud.setSummary(null, netClient.getLocalPlayerId());
 			compassHud.setVisible(true);
-			chatHud.setVisible(!mobileDevice);
+			chatHud.setVisible(chatAvailable);
 			if (pendingSpectateTimeout) {
 				clearTimeout(pendingSpectateTimeout);
 				pendingSpectateTimeout = null;
@@ -1805,7 +1806,7 @@ export async function main(): Promise<number> {
 		onChat(msg: any) {
 			chatHud.addMessage(msg.name || 'PLAYER', msg.color || 0x00ffff, msg.text || '', msg.playerId);
 			const isSystem = !msg.playerId || msg.playerId === 0;
-			if (isSystem || msg.playerId !== netClient.getLocalPlayerId()) {
+			if (edition.hasChat && (isSystem || msg.playerId !== netClient.getLocalPlayerId())) {
 				soundFX.chatNotify(isSystem);
 			}
 		},
@@ -2550,7 +2551,7 @@ export async function main(): Promise<number> {
 			// Active in-game input handling (only when not in pause menu, portrait guard, or typing)
 			if (!gameMenu.isOpen() && !portraitPaused) {
 				if (isSessionSummary) {
-					if (!chatTyping && !mobileDevice && keyInput.toggled(DIK_SLASH)) {
+					if (!chatTyping && chatAvailable && keyInput.toggled(DIK_SLASH)) {
 						chatHud.openInput(false, '/');
 					} else if (!chatTyping && (keyInput.toggled(DIK_SPACE) || keyInput.toggled(DIK_RETURN))) {
 						keyInput.consume(DIK_SPACE);
@@ -2560,8 +2561,8 @@ export async function main(): Promise<number> {
 						}
 					}
 				} else {
-					// Open chat box on Enter or forward slash when menu is closed (desktop only)
-					if (!chatTyping && !mobileDevice) {
+					// Open chat box on Enter or forward slash when menu is closed
+					if (!chatTyping && chatAvailable) {
 						if (keyInput.toggled(DIK_RETURN)) {
 							chatHud.openInput();
 						} else if (keyInput.toggled(DIK_SLASH)) {

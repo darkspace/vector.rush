@@ -41,10 +41,10 @@ Hit a building, a wall or a light trail and you crash. Hold <kbd>↓</kbd> to re
 | Respawn, skip intro | <kbd>Space</kbd> or <kbd>Enter</kbd> | A |
 | Switch camera | <kbd>&lt;</kbd> <kbd>&gt;</kbd> | LB / RB |
 | Menu | <kbd>Esc</kbd> | Start or B |
-| Chat and commands | <kbd>Enter</kbd> | |
+| Chat and commands (online) | <kbd>Enter</kbd> | |
 | Fullscreen | <kbd>F11</kbd> or <kbd>Alt</kbd>+<kbd>Enter</kbd> | |
 
-In the overhead cameras, all four arrow keys steer. Phones and tablets get on-screen buttons in landscape. Type `/help` in the chat to list the commands.
+In the overhead cameras, all four arrow keys steer. Phones and tablets get on-screen buttons in landscape. Type `/help` in the chat to list the commands. The standalone build hides the chat; add `?debug=1` to the address to show it.
 
 ## Vehicles
 
