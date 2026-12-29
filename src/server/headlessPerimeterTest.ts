@@ -95,8 +95,12 @@ import {
 	isInnerSquareIndex,
 	isPointInsideBuilding,
 	isRestoreKeyUnlocked,
-	isValidRestoreSpireCell
+	isValidRestoreSpireCell,
+	worldToGrid,
+	SEEKER_ROAM_SPEED,
+	SEEKER_BEFRIEND_RADIUS
 } from '../shared/gridDefs.js';
+import { getCreatureSpireCount } from '../shared/creatureDefs.js';
 import {
 	AVAILABLE_COLORS,
 	MINIGAME_FLAG_FADING_OUT,
@@ -105,6 +109,7 @@ import {
 	MINIGAME_RISING_SQ_SHIFT,
 	PROTOCOL_VERSION,
 	STATE_TICK_HEADER_BYTES,
+	STATE_TICK_PLAYER_BYTES,
 	TICK_DT,
 	VEHICLE_STATE,
 	decodeMinigameRisingSquare,
@@ -503,6 +508,25 @@ function testAll12MinigamePathsAndSpeedpads(): void {
 	fullArena.rasterizePowerCollectors(true);
 	fullArena.rasterizePowerTower();
 	fullArena.rasterizeSpeedpads(SPEEDPAD_PLACEMENTS);
+
+	// A sculpture stands in the middle of every outer square, with room to drive around it, and comes and goes with the square
+	for (const sq of GRID_SQUARES.filter((s) => s.isOuter)) {
+		const ringIsFree = (arena: GridArena, r: number, free: boolean): boolean => {
+			for (let d = -r; d <= r; d++) {
+				for (const [dx, dz] of [[d, -r], [d, r], [-r, d], [r, d]]) {
+					if ((arena.evaluateCollision(sq.centerGX + dx, sq.centerGZ + dz, false) === 'None') !== free) return false;
+				}
+			}
+			return true;
+		};
+		assert.ok(ringIsFree(fullArena, 0, false) && ringIsFree(fullArena, 1, false), `The centerpiece of square ${sq.index} must be solid`);
+		assert.ok(ringIsFree(fullArena, 2, true) && ringIsFree(fullArena, 3, true), `There must be room around the centerpiece of square ${sq.index}`);
+		const arena = new GridArena();
+		arena.setSquareBuildingsActive(BUILDING_FOOTPRINTS, sq.index, true);
+		assert.ok(ringIsFree(arena, 1, false), 'It must rise with its square');
+		arena.setSquareBuildingsActive(BUILDING_FOOTPRINTS, sq.index, false);
+		assert.ok(ringIsFree(arena, 1, true) && ringIsFree(arena, 0, true), 'It must be gone with its square');
+	}
 	const isSolid = (gx: number, gz: number): boolean => {
 		if (gx <= 0 || gx >= GRID_SIZE - 1 || gz < 0 || gz >= GRID_SIZE) return true;
 		return (fullArena.getFlags(gx, gz) & (OBSTACLE_TALL_BIT | SHORT_WALL_BIT | POWER_TOWER_BIT)) !== 0;
@@ -821,7 +845,8 @@ function testPrizesCollisionsAndBinaryProtocol(): void {
 	session.stepHeadlessTick(TICK_DT);
 	assert.equal(session.reactorPhase, REACTOR_PHASE.WORM_ROUND_ACTIVE, 'Round 1 outro must advance to Worm Round 2');
 	assert.equal(session.minigameRound, 2);
-	assert.equal(session.worms.length, 2 * getWormsPerPlayerForRound(2), '2 active players must spawn 8 worms (4/player) in SW quadrant (round 3)');
+	assert.equal(session.worms.length, getCreatureSpireCount(2, 2), 'The Hunters and Jellyfish of 2 active players must hold 8 white spires');
+	assert.equal(session.creatures.length, 8, '2 active players must get 4 Hunters and 4 Jellyfish in the SW quadrant (round 3)');
 
 	// Verify Final Round (round 3) outro -> RESTORE_CHARGES_CINEMATIC keeping safe vehicles parked in place
 	const sq11Spawn = OUTER_SQUARE_LAYOUTS[11].spawns[0];
@@ -895,7 +920,7 @@ function testPrizesCollisionsAndBinaryProtocol(): void {
 	assert.equal(p1.centerSpiresCaptured, 4);
 
 	// 3. Binary protocol round-trip (44-byte header including switchKeys spiresMask bits 3..6 + finishedMinigame flag bit 0x2000)
-	const buf = new ArrayBuffer(STATE_TICK_HEADER_BYTES + 38);
+	const buf = new ArrayBuffer(STATE_TICK_HEADER_BYTES + STATE_TICK_PLAYER_BYTES);
 	const view = new DataView(buf);
 	const syncState = session.getReactorSyncState();
 	writeStateTickHeader(
@@ -941,11 +966,14 @@ function testPrizesCollisionsAndBinaryProtocol(): void {
 		7,
 		50000,
 		123.5,
-		true
+		true,
+		false,
+		35
 	);
 	const decoded = decodeStateTickBinary(view, buf.byteLength)!;
 	assert.ok(decoded);
-	assert.equal(PROTOCOL_VERSION, 3);
+	assert.equal(PROTOCOL_VERSION, 4);
+	assert.equal(decoded.players[0].trailTarget, 35, 'Trail limits shortened by creatures must reach the clients');
 	assert.equal(decoded.minigameRound, 3);
 	assert.equal(decodeMinigameRisingSquare(decoded.minigameFlags), 5);
 	assert.equal(decoded.poweredSquaresMask, 0x001f);
@@ -974,7 +1002,7 @@ function testPrizesCollisionsAndBinaryProtocol(): void {
 	assert.equal(decoded.players[0].finishedMinigame, true);
 
 	session.dispose();
-	console.log('[PASS] Lowest-N prizes, wrong-color ColorMismatch, non-jumpable short walls, skip-materialize lock, countdown expiry, and binary v3 round-trip verified.');
+	console.log('[PASS] Lowest-N prizes, wrong-color ColorMismatch, non-jumpable short walls, skip-materialize lock, countdown expiry, and binary v4 round-trip verified.');
 }
 
 function runFullAutonomousCycle(botCount: number): void {
@@ -1924,25 +1952,25 @@ function testTrailLengthLimit60Units(): void {
 	assert.equal(vp.trailLengthLimit, FLOOR_TRAIL_LENGTH, 'Sustained regular floor driving must restore trailLengthLimit to 50');
 	assert.equal(vp.activeTrail.length, FLOOR_TRAIL_INTERSECTIONS, 'Sustained regular floor driving must restore activeTrail to 10 segments (50 units)');
 
-	// Near a worm (within 20u): limit smoothly grows 50 -> 100 (20 segments), then shrinks back when away.
-	vp.nearWorm = true;
+	// Followed by a Seeker: limit smoothly grows 50 -> 100 (20 segments), then shrinks back once it is gone.
+	vp.seekerBoost = true;
 	for (let step = 0; step < 400 && vp.gx < 95; step++) {
 		vp.step(padArena, 0.025);
 	}
 	assert.ok(
 		vp.trailLengthLimit > 60 && vp.trailLengthLimit < 90,
-		`Near a worm the limit must grow smoothly toward 100, got ${vp.trailLengthLimit}`
+		`With a Seeker the limit must grow smoothly toward 100, got ${vp.trailLengthLimit}`
 	);
 	for (let step = 0; step < 600 && vp.gx < 105; step++) {
 		vp.step(padArena, 0.025);
 	}
-	assert.equal(vp.trailLengthLimit, MAX_TRAIL_LENGTH, 'Sustained near-worm driving must reach trailLengthLimit 100');
-	assert.equal(vp.activeTrail.length, MAX_TRAIL_INTERSECTIONS, 'Near-worm trail must reach 20 segments (100 units)');
-	vp.nearWorm = false;
+	assert.equal(vp.trailLengthLimit, MAX_TRAIL_LENGTH, 'Sustained driving with a Seeker must reach trailLengthLimit 100');
+	assert.equal(vp.activeTrail.length, MAX_TRAIL_INTERSECTIONS, 'Trail with a Seeker must reach 20 segments (100 units)');
+	vp.seekerBoost = false;
 	for (let step = 0; step < 800 && vp.gx < 125; step++) {
 		vp.step(padArena, 0.025);
 	}
-	assert.equal(vp.trailLengthLimit, FLOOR_TRAIL_LENGTH, 'Leaving worm proximity must smoothly return the limit to 50');
+	assert.equal(vp.trailLengthLimit, FLOOR_TRAIL_LENGTH, 'Losing the Seeker must smoothly return the limit to 50');
 	assert.equal(vp.activeTrail.length, FLOOR_TRAIL_INTERSECTIONS);
 
 	// 2. Jump arch trail cleanup: jumping early then driving > 100 units clears all airborne cells & ramp bits
@@ -1968,6 +1996,7 @@ function testTrailLengthLimit60Units(): void {
 	for (const b of BUILDING_FOOTPRINTS) session.arena.clearBuildingFootprint(b);
 	session.arena.rasterizeShortWalls(generateShortWallCells(BUILDING_FOOTPRINTS), false);
 	session.arena.rasterizePowerCollectors(false);
+	session.arena.rasterizeCenterpieces(false);
 
 	const p1 = session.addPlayer(null, 'P1', AVAILABLE_COLORS[0], 'PROTOTYPE', 'STANDARD', 'tl1', 'manual', 0, '127.0.0.1', false)!;
 	const p2 = session.addPlayer(null, 'P2', AVAILABLE_COLORS[1], 'PROTOTYPE', 'STANDARD', 'tl2', 'manual', 0, '127.0.0.1', false)!;
@@ -2016,7 +2045,7 @@ function testTrailLengthLimit60Units(): void {
 	assert.ok(lenAfterRewind <= 0.05, `Expected 0-length snapshot trail after rewinding past tail, got ${lenAfterRewind}`);
 
 	session.dispose();
-	console.log('[PASS] Dynamic trail length (25u speedpad / 50u floor / 100u near worm): smooth shrink/grow transitions, ground/air tail eviction, snapshot trimming & safe rewind verified.');
+	console.log('[PASS] Dynamic trail length (25u speedpad / 50u floor / 100u with a Seeker): smooth shrink/grow transitions, ground/air tail eviction, snapshot trimming & safe rewind verified.');
 }
 
 function testWormHuntMechanics(): void {
@@ -2303,6 +2332,169 @@ function testWormHuntMechanics(): void {
 	console.log('[PASS] Grid Worm Hunt mechanics: 4/player spawn (no mid-round extras), 20s sky-drop, bounds/hazards, edge-exact jump-closed lasso, multi-capture, collector launch, 3-outer-square restore & inner-square perimeter race transitions verified.');
 }
 
+function testSeekerMechanics(): void {
+	const session = new GameSession('test_seekers', OPEN_SESSION_RULES, false);
+	const join = (n: number) =>
+		session.addPlayer(null, `P${n}`, AVAILABLE_COLORS[n - 1], 'PROTOTYPE', 'STANDARD', `s${n}`, 'manual', 0, '127.0.0.1', false)!;
+	const p1 = join(1);
+	const p2 = join(2);
+	for (const p of [p1, p2]) {
+		p.state = VEHICLE_STATE.DRIVING;
+		p.materializeFraction = 1.0;
+	}
+	session.poweredSquaresMask = 0;
+	for (let sq = 0; sq < TOTAL_GRID_SQUARES; sq++) {
+		session.arena.setSquareBuildingsActive(BUILDING_FOOTPRINTS, sq, false);
+	}
+
+	const sent: any[] = [];
+	const realBroadcast = session.broadcast.bind(session);
+	session.broadcast = (payload: any): void => {
+		if (payload.type === 'seeker_update') sent.push(payload);
+		realBroadcast(payload);
+	};
+	const reasons = (): string[] => sent.flatMap((m) => m.events.map((e: any) => e.reason));
+	const ownerOf = (id: number): number => session.seekers[id].ownerId;
+
+	session.startWormRound(0);
+	assert.equal(session.seekers.length, 2, 'Each of the 2 riders must get a Seeker');
+	assert.ok(session.seekers.every((s) => s.ownerId === 0), 'Seekers must start out ignoring everyone');
+	assert.equal(session.getReactorSyncState().seekers.length, 2, 'Joining clients must be told about the Seekers');
+
+	// Free Seekers keep to the quadrant's open floor, glide smoothly and never touch the arena
+	p1.parkAt(session.arena, gridToWorld(20), gridToWorld(20), CARDINAL_DIR.RIGHT);
+	p2.parkAt(session.arena, gridToWorld(20), gridToWorld(24), CARDINAL_DIR.RIGHT);
+	const seekerXZ = (id: number): [number, number] => {
+		const s = session.seekers[id];
+		const u = Math.min(1, s.legElapsedSec / s.legDurationSec);
+		return [s.fromX + (s.toX - s.fromX) * u, s.fromZ + (s.toZ - s.fromZ) * u];
+	};
+	let last = [seekerXZ(0), seekerXZ(1)];
+	for (let t = 0; t < 60 / TICK_DT; t++) {
+		session.stepHeadlessTick(TICK_DT);
+		for (let id = 0; id < 2; id++) {
+			const [x, z] = seekerXZ(id);
+			const gx = worldToGrid(x);
+			const gz = worldToGrid(z);
+			assert.ok(isGridInWormInnerQuadrant(0, gx, gz) && !isGridInReactorNoTrailZone(gx, gz), `Seeker ${id} strayed to (${gx},${gz})`);
+			assert.ok(!session.arena.hasTallObstacle(gx, gz), `Seeker ${id} flew into a structure at (${gx},${gz})`);
+			const moved = Math.hypot(x - last[id][0], z - last[id][1]);
+			assert.ok(moved <= SEEKER_ROAM_SPEED * TICK_DT + 0.01, `Seeker ${id} jumped ${moved.toFixed(2)}u in one tick`);
+			last[id] = [x, z];
+		}
+	}
+	assert.ok(reasons().filter((r) => r === 'roam').length >= 10, 'Free Seekers must keep choosing new places to go');
+	assert.ok(session.seekers.every((s) => s.ownerId === 0), 'Nobody came near, so nobody may be followed');
+
+	// Hold the Seekers and worms still so that each rule can be checked on its own
+	const place = (id: number, gx: number, gz: number): void => {
+		Object.assign(session.seekers[id], {
+			fromX: gridToWorld(gx), toX: gridToWorld(gx), fromZ: gridToWorld(gz), toZ: gridToWorld(gz), legElapsedSec: 0, legDurationSec: 1e6
+		});
+	};
+	const start = (p: typeof p1, gx: number, gz: number): void => {
+		p.spawnAt(session.arena, gridToWorld(gx), gridToWorld(gz), CARDINAL_DIR.RIGHT);
+		p.beginDriving(session.arena);
+		p.gridState.speed = 20;
+	};
+	const run = (seconds: number): void => {
+		for (let t = 0; t < seconds / TICK_DT; t++) session.stepHeadlessTick(TICK_DT);
+	};
+	const jump = (p: typeof p1): void => session.handleInput(p.playerId, { turnDir: 0, targetDir: null, jump: true });
+	for (const w of session.worms) {
+		Object.assign(w, { state: 'falling', fallDelaySec: 1e6, fallElapsedSec: 0 });
+	}
+	(session as any).refreshWormArenaHazards();
+	session.arena.clearAllTrails();
+	place(0, 120, 60);
+	place(1, 120, 92);
+
+	// Driving right under it is not enough, and neither is a jump far away
+	start(p1, 108, 60);
+	run(4);
+	assert.ok(p1.gridState.gx > 122, 'P1 must have driven past the Seeker');
+	assert.equal(ownerOf(0), 0, 'Passing by without jumping must not win a Seeker over');
+	jump(p1);
+	run(1);
+	assert.equal(ownerOf(0), 0, `A jump farther than ${SEEKER_BEFRIEND_RADIUS}u away must not win a Seeker over`);
+	assert.equal(p1.gridState.trailLengthLimit, FLOOR_TRAIL_LENGTH, 'Without a Seeker the trail must stay at 50u');
+
+	// Jumping close to it is
+	sent.length = 0;
+	start(p1, 114, 60);
+	run(0.6);
+	jump(p1);
+	run(0.6);
+	assert.equal(ownerOf(0), p1.playerId, 'Jumping next to a free Seeker must make it follow');
+	assert.deepEqual(reasons(), ['befriend'], 'Winning a Seeker over must be announced exactly once');
+	place(1, p1.gridState.gx + 7, 60);
+	sent.length = 0;
+	run(3.2);
+	assert.equal(p1.gridState.seekerBoost, true);
+	assert.equal(p1.gridState.trailLengthLimit, MAX_TRAIL_LENGTH, 'A following Seeker must raise the trail limit to 100u');
+	assert.deepEqual(sent, [], 'A following Seeker must not cost any network traffic');
+
+	// One each: its rider cannot collect a second one, and another rider cannot take it
+	place(1, p1.gridState.gx + 2, 60);
+	jump(p1);
+	run(0.8);
+	assert.equal(ownerOf(1), 0, 'A rider who has a Seeker must not win over a second one');
+	place(1, 60, 60);
+	start(p2, p1.gridState.gx - 2, 61);
+	jump(p2);
+	run(0.8);
+	assert.equal(ownerOf(0), p1.playerId, 'Jumping next to a Seeker that follows someone must not take it from them');
+
+	// A crash sends it off again, and the trail bonus with it
+	sent.length = 0;
+	p2.parkAt(session.arena, gridToWorld(20), gridToWorld(24), CARDINAL_DIR.RIGHT);
+	const front = session.arena.stepGridCoord(p1.gridState.gx, p1.gridState.gz, CARDINAL_DIR.RIGHT);
+	for (let k = 0; k < 3; k++) session.arena.setGroundVehicleId(front.gx + k, front.gz, p2.playerId);
+	run(1);
+	assert.equal(p1.state, VEHICLE_STATE.DEREZ, 'P1 must have crashed');
+	assert.equal(ownerOf(0), 0, 'A crash must cost the rider their Seeker');
+	assert.deepEqual(reasons(), ['lost']);
+	assert.ok(Math.hypot(seekerXZ(0)[0] - p1.gridState.getWorldX(session.arena), seekerXZ(0)[1] - p1.gridState.getWorldZ(session.arena)) < 15, 'It must set off from where its rider crashed');
+	session.arena.clearAllTrails();
+	start(p1, 112, 70);
+	run(0.2);
+	assert.equal(p1.gridState.seekerBoost, false, 'Without the Seeker the bonus must be gone');
+
+	// It can be won back, and is let go when its rider leaves
+	place(0, 116, 70);
+	jump(p1);
+	run(0.6);
+	assert.equal(ownerOf(0), p1.playerId, 'A lost Seeker must be winnable again');
+	const p3 = join(3);
+	p3.state = VEHICLE_STATE.DRIVING;
+	run(0.1);
+	assert.equal(session.seekers.length, 3, 'Someone joining mid-round must get a Seeker to win over too');
+	session.removePlayer(p1.playerId);
+	run(0.1);
+	assert.equal(ownerOf(0), 0, 'A Seeker must be free again when its rider leaves');
+
+	// CPU riders look for one before they lasso, and get the longer trail from it
+	const bot = session.addBot()!;
+	run(0.1);
+	assert.equal(session.seekers.length, 3, 'There must be no more Seekers than riders');
+	for (const w of session.worms) w.fallDelaySec = 1;
+	bot.state = VEHICLE_STATE.DRIVING;
+	start(bot, 106, 60);
+	let befriendedAfter = -1;
+	for (let t = 0; t < 30 / TICK_DT && befriendedAfter < 0; t++) {
+		session.stepHeadlessTick(TICK_DT);
+		if (session.seekers.some((s) => s.ownerId === bot.playerId)) befriendedAfter = t * TICK_DT;
+	}
+	assert.ok(befriendedAfter >= 0, 'A CPU rider must win a Seeker over within 30s');
+
+	// They leave with the worms
+	session.startMinigameRound(0);
+	assert.equal(session.seekers.length, 0, 'Seekers must be gone once the worm round is over');
+
+	session.dispose();
+	console.log('[PASS] Seekers: 1/rider, roam within the quadrant, follow only after a jump within 15u, 100u trail, one each, lost on crash/leave, CPU riders win them over.');
+}
+
 console.log('=== vector.rush Headless Perimeter Mini-Game & 13-Square Test Suite ===');
 test13SquaresAndGeometryIntegrity();
 testReactorNoTrailZone();
@@ -2313,6 +2505,7 @@ testSpireArrivalWithBlockedCellBehind();
 testAll12MinigamePathsAndSpeedpads();
 testPrizesCollisionsAndBinaryProtocol();
 testWormHuntMechanics();
+testSeekerMechanics();
 testSessionSummaryFlow();
 testSpectatorJoinDuringSectorGames();
 runFullAutonomousCycle(1);

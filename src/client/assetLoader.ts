@@ -182,7 +182,11 @@ export async function preloadAllGameAssets(): Promise<void> {
 		'assets/meshes/reactor.gltf?v=reactor_v2',
 		'assets/meshes/vehicleKey.gltf?v=key_v1',
 		'assets/meshes/powerCollector.gltf?v=collector_v2',
-		'assets/meshes/gridWorm.gltf?v=worm_v1'
+		'assets/meshes/gridWorm.gltf?v=worm_v1',
+		'assets/meshes/seeker.gltf?v=seeker_v1',
+		'assets/meshes/centerpieces.gltf?v=centerpieces_v1',
+		'assets/meshes/greenery.gltf?v=greenery_v1',
+		...['centipede', 'moth', 'hunter', 'jelly', 'strider', 'crab'].map((kind) => `assets/meshes/${kind}.gltf?v=creature_v1`)
 	];
 
 	const textures: string[] = [];

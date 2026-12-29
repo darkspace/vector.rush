@@ -12,6 +12,7 @@ import {
 	DEFAULT_PICKUP_COUNT,
 	DEFAULT_SPEEDPAD_COUNT,
 	DEFAULT_SPEED_TIER,
+	CENTERPIECE_RADIUS_GRID,
 	GRID_HALF_EXTENT,
 	GRID_SIZE,
 	GRID_SPACING,
@@ -22,7 +23,6 @@ import {
 	FLOOR_TRAIL_LENGTH,
 	MAX_TRAIL_LENGTH,
 	getTargetTrailLength,
-	WORM_NEAR_TRAIL_RADIUS,
 	SPEEDPAD_TRAIL_INTERSECTIONS,
 	SPEEDPAD_TRAIL_LENGTH,
 	TRAIL_LENGTH_TRANSITION_RATE,
@@ -112,7 +112,6 @@ export {
 	FLOOR_TRAIL_LENGTH,
 	MAX_TRAIL_LENGTH,
 	getTargetTrailLength,
-	WORM_NEAR_TRAIL_RADIUS,
 	SPEEDPAD_TRAIL_INTERSECTIONS,
 	SPEEDPAD_TRAIL_LENGTH,
 	TRAIL_LENGTH_TRANSITION_RATE,
@@ -782,6 +781,22 @@ export class GridArena {
 		for (let i = 0; i < buildings.length; i++) {
 			this.setBuildingFootprint(buildings[i], true);
 		}
+		this.rasterizeCenterpieces(true);
+	}
+
+	/** Makes the sculptures in the middle of the outer squares (or of just one square) solid, or removes them. */
+	public rasterizeCenterpieces(active: boolean, squareIndex?: number): void {
+		const r = CENTERPIECE_RADIUS_GRID;
+		for (const sq of GRID_SQUARES) {
+			if (!sq.isOuter || (squareIndex !== undefined && sq.index !== squareIndex)) continue;
+			for (let gz = sq.centerGZ - r; gz <= sq.centerGZ + r; gz++) {
+				for (let gx = sq.centerGX - r; gx <= sq.centerGX + r; gx++) {
+					const idx = this.getIndex(gx, gz);
+					if (active) this.matrix[idx] |= OBSTACLE_TALL_BIT;
+					else this.matrix[idx] &= ~OBSTACLE_TALL_BIT;
+				}
+			}
+		}
 	}
 
 	/**
@@ -793,6 +808,7 @@ export class GridArena {
 				this.setBuildingFootprint(buildings[i], active);
 			}
 		}
+		this.rasterizeCenterpieces(active, squareIndex);
 	}
 
 	/**
@@ -1899,12 +1915,17 @@ export class GridVehicleState {
 	private reqJumpCount = 0;
 
 	public segmentClaimed = false;
-	/** FIFO queue of currently active arena-claimed segments, capped to dynamic trailLengthLimit (25 on speedpad, 50 on regular floor, 100 near a worm). */
+	/** FIFO queue of currently active arena-claimed segments, capped to dynamic trailLengthLimit (25 on speedpad, 50 on regular floor, 100 while a Seeker follows). */
 	public activeTrail: ActiveTrailSegment[] = [];
 	public speedpadBoosted = false;
 	public trailLengthLimit = FLOOR_TRAIL_LENGTH;
-	/** True while within WORM_NEAR_TRAIL_RADIUS of a live worm (set by GameSession each tick; raises trail limit to 100). */
-	public nearWorm = false;
+	/** True while a Seeker follows this vehicle (set by GameSession each tick; raises trail limit to 100). */
+	public seekerBoost = false;
+	/** Trail length lost to feeding Light Moths, and the most a clamped-on Hunter leaves (both set by GameSession each tick). */
+	public trailPenalty = 0;
+	public trailCap = MAX_TRAIL_LENGTH;
+	/** Share of the normal top speed left while a Hunter hangs on (set by GameSession each tick). */
+	public speedScale = 1;
 	public slowdown = false;
 	public speedup = false;
 	public autoBraking = false;
@@ -1933,9 +1954,9 @@ export class GridVehicleState {
 			return 0.0;
 		}
 		if (this.speedup) {
-			return this.maxSpeed * PLAYER_BOOST_MULTIPLIER;
+			return this.maxSpeed * PLAYER_BOOST_MULTIPLIER * this.speedScale;
 		}
-		return this.maxSpeed;
+		return this.maxSpeed * this.speedScale;
 	}
 
 	public reset(
@@ -1963,7 +1984,10 @@ export class GridVehicleState {
 		this.activeTrail.length = 0;
 		this.speedpadBoosted = false;
 		this.trailLengthLimit = FLOOR_TRAIL_LENGTH;
-		this.nearWorm = false;
+		this.seekerBoost = false;
+		this.trailPenalty = 0;
+		this.trailCap = MAX_TRAIL_LENGTH;
+		this.speedScale = 1;
 		this.slowdown = false;
 		this.speedup = false;
 		this.autoBraking = false;
@@ -2108,13 +2132,16 @@ export class GridVehicleState {
 		this.activeTrail.length = 0;
 	}
 
-	/**
-	 * Smoothly slews `trailLengthLimit` toward `SPEEDPAD_TRAIL_LENGTH` (50) while on a speedpad
-	 * or `MAX_TRAIL_LENGTH` (100) on regular floor proportionally to distance driven (no abrupt truncation).
-	 */
+	/** Length `trailLengthLimit` is moving toward right now. */
+	public getTrailTarget(): number {
+		const base = getTargetTrailLength(this.speedpadBoosted, this.seekerBoost);
+		return Math.max(SPEEDPAD_TRAIL_LENGTH, Math.min(this.trailCap, base - this.trailPenalty));
+	}
+
+	/** Smoothly slews `trailLengthLimit` toward `getTrailTarget()` proportionally to distance driven (no abrupt truncation). */
 	public advanceTrailLengthLimit(deltaDist: number): void {
 		if (deltaDist <= 0.0) return;
-		const target = getTargetTrailLength(this.speedpadBoosted, this.nearWorm);
+		const target = this.getTrailTarget();
 		const step = deltaDist * TRAIL_LENGTH_TRANSITION_RATE;
 		if (this.trailLengthLimit > target) {
 			this.trailLengthLimit = Math.max(target, this.trailLengthLimit - step);

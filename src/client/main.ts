@@ -85,6 +85,8 @@ import {
 	isCinematicPhase,
 	isMinigamePhase,
 	isSwitchPhase,
+	GRID_SPACING,
+	gridToWorld,
 	isWormPhase
 } from '../shared/gridDefs.js';
 import {
@@ -136,6 +138,8 @@ import { Intro } from './intro.js';
 import { CARDINAL_DIR, VEHICLE_STATE, Vehicle } from './vehicle.js';
 import { NeonCity } from './neonCity.js';
 import { FloorObjectiveArrow } from './floorObjectiveArrow.js';
+import { CreatureShow } from './creatures/creatureShow.js';
+import { SeekerFlock } from './seekerFlock.js';
 
 export enum APP_STATE {
 	INTRO_ANIMATING = 0,
@@ -266,6 +270,13 @@ export async function main(): Promise<number> {
 	const floorObjectiveArrow = new FloorObjectiveArrow();
 	scene.add(floorObjectiveArrow.mesh);
 
+	const getRider = (playerId: number): Vehicle | null =>
+		playerId === netClient.getLocalPlayerId() && !isSpectating
+			? localVehicle
+			: (remotePlayers.get(playerId)?.vehicleObj ?? null);
+	const seekerFlock = new SeekerFlock(scene, getRider);
+	const creatureShow = new CreatureShow(scene, getRider, (message, durationMs) => showToast(message, durationMs));
+
 	const minigameHud = new MinigameHUD();
 	minigameHud.init('game-canvas');
 	minigameHud.onCountdownTick = (urgent: boolean) => {
@@ -289,6 +300,7 @@ export async function main(): Promise<number> {
 	sessionSummaryHud.init('canvas-container');
 
 	let currentReactorPhase: REACTOR_PHASE = REACTOR_PHASE.ELEVATED;
+	let seekerWasScared = false;
 	let currentSwitchMask = 0;
 	let currentSwitchKeys: SwitchKeyState[] = createEmptySwitchKeys();
 	const scratchTickSwitchKeys: SwitchKeyState[] = createEmptySwitchKeys();
@@ -935,6 +947,13 @@ export async function main(): Promise<number> {
 			incomingRestoreSpires,
 			incomingWorms
 		);
+		if (!isWormPhase(phase)) {
+			seekerFlock.clear();
+			creatureShow.clear();
+		} else {
+			if (Array.isArray(msg?.seekers)) seekerFlock.sync(msg.seekers);
+			if (Array.isArray(msg?.creatures)) creatureShow.sync(msg.creatures);
+		}
 		compassHud.setToroidal(true);
 		updateCompassObjective();
 	}
@@ -944,7 +963,18 @@ export async function main(): Promise<number> {
 		lastCompassMagSpawned = neonCity.getSpawnedMagneticCount();
 		const viewPlayerId =
 			isSpectating && spectatedPlayerId !== null ? spectatedPlayerId : netClient.getLocalPlayerId();
-		compassHud.setPickups(neonCity.getActivePickupPlacements(viewPlayerId));
+		// Once every worm and creature is beaten only the spires matter
+		const seekerBlips = seekerFlock.getRadarBlips(viewPlayerId, neonCity.hasUncaughtWorms() || creatureShow.hasLiving());
+		// Without a Seeker the nearest free one comes before any worm or creature
+		const mayHunt = seekerBlips.length === 0;
+		compassHud.setPickups([
+			...neonCity.getActivePickupPlacements(viewPlayerId).map((p) => (mayHunt ? { ...p, isPrey: false } : p)),
+			...creatureShow.getObjectives(viewPlayerId).map((p) => {
+				p.isPrey = !mayHunt;
+				return p;
+			}),
+			...seekerBlips
+		]);
 		const activeObjective = isMinigamePhase(currentReactorPhase)
 			? neonCity.getActiveMinigameSpireForPlayer(viewPlayerId)
 			: neonCity.getActiveKeyForPlayer(viewPlayerId);
@@ -1405,8 +1435,42 @@ export async function main(): Promise<number> {
 			if (appState !== APP_STATE.IN_GAME || isLeavingMatch) return;
 			if (Array.isArray(msg?.worms)) {
 				neonCity.syncWorms(msg.worms, msg.reason, msg.eventIds, false);
+				if (msg.reason === 'lasso' || msg.reason === 'collect') {
+					for (const w of msg.worms) {
+						if (!msg.eventIds?.includes(w.id)) continue;
+						seekerFlock.celebrate(
+							msg.reason === 'collect'
+								? w.collectedBy
+								: seekerFlock.getNearestFollowedPlayer(gridToWorld(w.gx), gridToWorld(w.gz), 40)
+						);
+					}
+				}
 				updateCompassObjective();
 			}
+		},
+		onSeekerUpdate(msg: any) {
+			if (appState !== APP_STATE.IN_GAME || isLeavingMatch) return;
+			if (!isWormPhase(currentReactorPhase) || !Array.isArray(msg?.seekers)) return;
+			const localId = isSpectating ? 0 : netClient.getLocalPlayerId();
+			const hadSeeker = seekerFlock.isFollowing(localId);
+			seekerFlock.sync(msg.seekers, msg.events);
+			const hasSeeker = seekerFlock.isFollowing(localId);
+			if (hasSeeker && !hadSeeker) {
+				showToast('SEEKER JOINED: LONGER TRAIL', 2800);
+			} else if (hadSeeker && !hasSeeker) {
+				showToast(seekerWasScared ? 'A HUNTER SCARED OFF YOUR SEEKER' : 'YOUR SEEKER WANDERED OFF', 2500);
+			}
+			seekerWasScared = false;
+			updateCompassObjective();
+		},
+		onCreatureUpdate(msg: any) {
+			if (appState !== APP_STATE.IN_GAME || isLeavingMatch) return;
+			if (!isWormPhase(currentReactorPhase) || !Array.isArray(msg?.creatures)) return;
+			const localId = isSpectating ? 0 : netClient.getLocalPlayerId();
+			creatureShow.apply(msg.creatures, msg.removed ?? [], msg.events ?? [], localId);
+			// The Seeker's own message about it follows right after this one
+			seekerWasScared = (msg.events ?? []).some((e: any) => e.reason === 'scare' && e.playerId === localId);
+			updateCompassObjective();
 		},
 		onSessionSummary(msg: any) {
 			if (appState !== APP_STATE.IN_GAME || isLeavingMatch) return;
@@ -1702,13 +1766,13 @@ export async function main(): Promise<number> {
 				const speedpadBoosted = (flags & 0x10) !== 0;
 				const finishedMinigame = (flags & 0x2000) !== 0;
 				const braking = (flags & 0x4000) !== 0;
-				const nearWorm = (flags & 0x8000) !== 0;
 				const materializeFraction = view.getFloat32(pOff + 6, true);
 				const speed = view.getFloat32(pOff + 10, true);
 				const worldX = view.getFloat32(pOff + 14, true);
 				const worldZ = view.getFloat32(pOff + 18, true);
 				const score = view.getUint32(pOff + 26, true);
 				const dist = view.getFloat64(pOff + 30, true);
+				const trailTarget = view.getUint8(pOff + 38) * GRID_SPACING;
 
 				if (playerId === localId) {
 					if (localPlayerScore !== score) {
@@ -1727,7 +1791,7 @@ export async function main(): Promise<number> {
 						cardinalDir,
 						speedpadBoosted,
 						braking,
-						nearWorm
+						trailTarget
 					);
 				} else {
 					const entry = remotePlayers.get(playerId);
@@ -1749,7 +1813,7 @@ export async function main(): Promise<number> {
 							cardinalDir,
 							speedpadBoosted,
 							braking,
-							nearWorm
+							trailTarget
 						);
 					}
 				}
@@ -2222,6 +2286,8 @@ export async function main(): Promise<number> {
 		(window as any).__appState = () => appState;
 		(window as any).__netClient = netClient;
 		(window as any).__remotePlayers = remotePlayers;
+		(window as any).__seekerFlock = seekerFlock;
+		(window as any).__creatureShow = creatureShow;
 		(window as any).__compassHud = compassHud;
 		(window as any).__topRightActions = topRightActions;
 		(window as any).__spectateHud = spectateHud;
@@ -2311,6 +2377,8 @@ export async function main(): Promise<number> {
 				delete (window as any).__appState;
 				delete (window as any).__netClient;
 				delete (window as any).__remotePlayers;
+				delete (window as any).__seekerFlock;
+				delete (window as any).__creatureShow;
 				delete (window as any).__compassHud;
 				delete (window as any).__chatHud;
 				delete (window as any).__tickClock;
@@ -2494,7 +2562,7 @@ export async function main(): Promise<number> {
 				return;
 			}
 
-			neonCity.update(simDt);
+			neonCity.update(simDt, vehicleCamera.getActiveCamera());
 			const curMagSpawned = neonCity.getSpawnedMagneticCount();
 			if (
 				(currentReactorPhase === REACTOR_PHASE.RESTORING_CITY || currentReactorPhase === REACTOR_PHASE.RESTORE_REACTOR_CINEMATIC) &&
@@ -2831,6 +2899,8 @@ export async function main(): Promise<number> {
 			}
 			const activeViewVehicle = spectatedEntry ? spectatedEntry.vehicleObj : localVehicle!;
 			const activeViewPlayerId = spectatedEntry ? spectatedEntry.playerId : netClient.getLocalPlayerId();
+			seekerFlock.update(simDt, activeViewPlayerId, isWormPhase(currentReactorPhase));
+			creatureShow.update(simDt, activeViewPlayerId, currentMinigameRound, isWormPhase(currentReactorPhase));
 
 			const isMinigameOutro = currentReactorPhase === REACTOR_PHASE.MINIGAME_OUTRO_POWERUP;
 			const isMinigameFinisherWatch =
@@ -3016,7 +3086,8 @@ export async function main(): Promise<number> {
 				wormsCollected: hudWormStats ? hudWormStats.collected : 0,
 				wormsTotal: hudWormStats ? hudWormStats.total : 0,
 				wormsActiveCount: hudWormStats ? hudWormStats.activeWormCount : 0,
-				wormsSpireCount: hudWormStats ? hudWormStats.activeSpireCount : 0
+				wormsSpireCount: hudWormStats ? hudWormStats.activeSpireCount : 0,
+				wormsHint: creatureShow.getUrgentHint(localPlayerIdForHud) || compassHud.getObjectiveHint()
 			});
 			const activePromptMode = keyInput.getActivePromptMode(mobileDevice);
 

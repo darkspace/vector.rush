@@ -9,6 +9,7 @@ Web Audio API. Every sound is synthesized live (no samples):
 ***********************************************************************************/
 
 import { isAudioForceMuted } from './audioMute.js';
+import { type CreatureEventReason, type CreatureKind } from '../shared/creatureDefs.js';
 import { VEHICLE_STATE } from '../shared/protocol.js';
 import {
 	CARDINAL_DIR,
@@ -1991,6 +1992,215 @@ export class SoundFXManager {
 				// ignore
 			}
 		}, 350);
+	}
+
+	/** A little creature voice: each note glides from one pitch to another with a fast warble. */
+	private seekerVoice(pos: Vec3Like, notes: readonly { at: number; from: number; to: number; dur: number }[], level: number): void {
+		if (!this.isRunning() || !this.ctx || !this.gameplayBus) return;
+		const ctx = this.ctx;
+		const t = this.now;
+
+		const panner = this.createPanner(30, 0.9, 600);
+		this.setPannerPosImmediate(panner, pos.x, pos.y, this.wrapSpatialZ(pos.z));
+		panner.connect(this.gameplayBus);
+		// A soft peak around the voice makes it sound like a throat rather than a beep
+		const throat = ctx.createBiquadFilter();
+		throat.type = 'peaking';
+		throat.frequency.value = 1900;
+		throat.Q.value = 1.4;
+		throat.gain.value = 9;
+		throat.connect(panner);
+
+		let end = 0;
+		for (const n of notes) {
+			const st = t + n.at;
+			end = Math.max(end, n.at + n.dur);
+			const osc = ctx.createOscillator();
+			const warble = ctx.createOscillator();
+			const warbleDepth = ctx.createGain();
+			const gain = ctx.createGain();
+			osc.type = 'triangle';
+			osc.frequency.setValueAtTime(n.from, st);
+			osc.frequency.exponentialRampToValueAtTime(n.to, st + n.dur * 0.7);
+			warble.frequency.value = 27;
+			warbleDepth.gain.value = n.to * 0.025;
+			warble.connect(warbleDepth);
+			warbleDepth.connect(osc.frequency);
+			gain.gain.setValueAtTime(0.0001, st);
+			gain.gain.linearRampToValueAtTime(level, st + 0.015);
+			gain.gain.exponentialRampToValueAtTime(0.0001, st + n.dur);
+			osc.connect(gain);
+			gain.connect(throat);
+			osc.start(st);
+			warble.start(st);
+			osc.stop(st + n.dur + 0.02);
+			warble.stop(st + n.dur + 0.02);
+		}
+
+		setTimeout(() => {
+			try {
+				throat.disconnect();
+				panner.disconnect();
+			} catch {
+				// ignore
+			}
+		}, (end + 0.2) * 1000);
+	}
+
+	/** Delighted rising trill when a Seeker starts following someone. */
+	public playSeekerBefriend(pos: Vec3Like): void {
+		this.seekerVoice(
+			pos,
+			[
+				{ at: 0, from: 620, to: 930, dur: 0.13 },
+				{ at: 0.12, from: 830, to: 1245, dur: 0.13 },
+				{ at: 0.24, from: 1110, to: 1865, dur: 0.34 }
+			],
+			0.3
+		);
+	}
+
+	/** Falling whimper when a Seeker loses its rider. */
+	public playSeekerLost(pos: Vec3Like): void {
+		this.seekerVoice(
+			pos,
+			[
+				{ at: 0, from: 1050, to: 740, dur: 0.24 },
+				{ at: 0.26, from: 780, to: 430, dur: 0.5 }
+			],
+			0.24
+		);
+	}
+
+	/** Quick double chirp when its rider catches a worm or collects a spire. */
+	public playSeekerChirp(pos: Vec3Like): void {
+		this.seekerVoice(
+			pos,
+			[
+				{ at: 0, from: 1100, to: 1650, dur: 0.1 },
+				{ at: 0.11, from: 1300, to: 2100, dur: 0.16 }
+			],
+			0.22
+		);
+	}
+
+	/** The voice of a creature of Worm Hunt rounds 2-4 for something that just happened to it. */
+	public playCreature(kind: CreatureKind, reason: CreatureEventReason, pos: Vec3Like): void {
+		if (!this.isRunning() || !this.ctx || !this.gameplayBus) return;
+		const t = this.now;
+		const isHuge = kind === 'strider';
+		const panner = this.createPanner(isHuge ? 60 : 32, isHuge ? 0.8 : 0.95, 800);
+		this.setPannerPosImmediate(panner, pos.x, pos.y, this.wrapSpatialZ(pos.z));
+		panner.connect(this.gameplayBus);
+
+		let dur = 1.2;
+		switch (reason) {
+			case 'land':
+			case 'stomp':
+				if (isHuge) {
+					// A falling weight, the floor giving way, and servo motors catching it
+					const loud = reason === 'land' ? 1 : 0.55; // Its steps keep coming
+					this.tone(panner, 'sine', 84, 27, t, 0.7, 0.55 * loud, 0.008);
+					this.noise(panner, 'lowpass', 420, 60, 0.8, t, 0.55, 0.4 * loud, 0.006);
+					this.tone(panner, 'sawtooth', 190, 92, t + 0.12, 0.35, 0.035, 0.05);
+				} else if (kind === 'centipede' || kind === 'crab') {
+					this.tone(panner, 'sine', 130, 42, t, 0.24, 0.26, 0.01);
+					this.noise(panner, 'bandpass', 2400, 900, 2, t, 0.14, 0.09);
+				}
+				break;
+			case 'cut':
+				// A crack of shell and a two-voiced shriek, one for each half
+				this.noise(panner, 'bandpass', 3400, 700, 1.4, t, 0.22, 0.42);
+				this.tone(panner, 'square', 210, 60, t, 0.18, 0.14);
+				this.tone(panner, 'sawtooth', 980, 420, t + 0.06, 0.55, 0.09, 0.03);
+				this.tone(panner, 'sawtooth', 760, 300, t + 0.14, 0.6, 0.08, 0.03);
+				break;
+			case 'freeze':
+			case 'lock':
+				// Ice spreading: a hiss topped with splinters of glass
+				this.noise(panner, 'highpass', 5200, 2600, 0.8, t, 0.7, 0.26, 0.05);
+				[1568, 2093, 2637, 3136, 3951].forEach((f, i) => this.tone(panner, 'triangle', f, f * 0.985, t + i * 0.055, 0.5, 0.2));
+				if (isHuge) {
+					this.tone(panner, 'sine', 70, 40, t, 0.6, 0.45);
+					this.tone(panner, 'square', 330, 165, t + 0.05, 0.16, 0.12); // The lock snapping shut
+				}
+				dur = 1.5;
+				break;
+			case 'thaw':
+				for (let i = 0; i < 6; i++) this.noise(panner, 'bandpass', 3000 - i * 260, 1200, 5, t + i * 0.045 + Math.random() * 0.02, 0.09, 0.45);
+				this.tone(panner, 'sawtooth', 300, 640, t + 0.2, 0.35, 0.07, 0.04);
+				break;
+			case 'feed':
+				// Quick wing beats and a delighted chitter
+				for (let i = 0; i < 7; i++) this.noise(panner, 'bandpass', 900 + 60 * i, 500, 1.2, t + i * 0.055, 0.05, 0.3);
+				this.tone(panner, 'triangle', 1180, 1760, t + 0.1, 0.16, 0.34, 0.02);
+				this.tone(panner, 'triangle', 1320, 1980, t + 0.27, 0.2, 0.34, 0.02);
+				break;
+			case 'chase':
+				// Turbines winding up under a two-tone lock-on
+				this.tone(panner, 'sawtooth', 90, 340, t, 0.7, 0.13, 0.2);
+				this.noise(panner, 'bandpass', 500, 2600, 1.5, t, 0.8, 0.14, 0.3);
+				this.tone(panner, 'square', 880, 880, t, 0.07, 0.07);
+				this.tone(panner, 'square', 1174, 1174, t + 0.11, 0.07, 0.07);
+				break;
+			case 'scare':
+				this.tone(panner, 'sawtooth', 420, 95, t, 0.8, 0.22, 0.03);
+				this.tone(panner, 'square', 283, 70, t, 0.8, 0.12, 0.03);
+				this.noise(panner, 'bandpass', 1500, 400, 0.9, t, 0.7, 0.25, 0.03);
+				break;
+			case 'clamp':
+				// Three claws of steel
+				[0, 0.08, 0.15].forEach((at, i) => {
+					this.noise(panner, 'bandpass', 2600 + i * 500, 1500, 3, t + at, 0.12, 0.34);
+					this.tone(panner, 'square', 240 + i * 45, 130, t + at, 0.12, 0.16);
+				});
+				this.tone(panner, 'sawtooth', 120, 170, t + 0.18, 0.7, 0.12, 0.1);
+				break;
+			case 'release':
+				this.noise(panner, 'bandpass', 700, 2300, 1.3, t, 0.5, 0.17, 0.05);
+				this.tone(panner, 'square', 200, 330, t, 0.12, 0.08);
+				break;
+			case 'beaten':
+				if (kind === 'moth') {
+					// Zapped by the Power Collector
+					for (let i = 0; i < 5; i++) this.noise(panner, 'highpass', 2800, 1400, 1, t + i * 0.07 + Math.random() * 0.03, 0.08, 0.3);
+					this.tone(panner, 'sawtooth', 110, 98, t, 0.45, 0.2);
+				} else if (kind === 'jelly') {
+					// A big wet bubble
+					this.tone(panner, 'sine', 220, 940, t, 0.14, 0.4);
+					this.tone(panner, 'sine', 940, 180, t + 0.14, 0.4, 0.25);
+					this.noise(panner, 'bandpass', 1200, 400, 1, t + 0.12, 0.3, 0.2);
+				} else if (kind === 'hunter') {
+					this.noise(panner, 'lowpass', 3600, 200, 0.8, t, 0.6, 0.45);
+					this.tone(panner, 'sawtooth', 520, 50, t, 0.6, 0.2);
+				} else if (kind === 'centipede') {
+					// The ice shatters
+					this.noise(panner, 'highpass', 4200, 1500, 0.9, t, 0.45, 0.4);
+					[3136, 2349, 1760, 1319].forEach((f, i) => this.tone(panner, 'triangle', f, f * 0.8, t + i * 0.04, 0.18, 0.22));
+					this.tone(panner, 'sine', 150, 45, t, 0.25, 0.25);
+				} else if (kind === 'crab') {
+					this.noise(panner, 'bandpass', 1900, 500, 2, t, 0.2, 0.42);
+					this.tone(panner, 'square', 330, 75, t, 0.25, 0.2);
+				} else if (isHuge) {
+					// A long groan before it hits the floor
+					this.tone(panner, 'sawtooth', 130, 38, t, 1.7, 0.28, 0.15);
+					this.tone(panner, 'sawtooth', 196, 55, t + 0.15, 1.6, 0.18, 0.15);
+					this.tone(panner, 'sine', 64, 24, t + 1.35, 1.0, 0.6, 0.01);
+					this.noise(panner, 'lowpass', 520, 50, 0.8, t + 1.35, 1.0, 0.5, 0.01);
+					dur = 3;
+				}
+				// Whatever it was, a white spire comes free
+				[587.33, 880, 1174.66, 1479.98].forEach((f, i) => this.tone(panner, 'triangle', f, f, t + 0.3 + i * 0.12, 0.5, 0.18));
+				break;
+		}
+
+		setTimeout(() => {
+			try {
+				panner.disconnect();
+			} catch {
+				// ignore
+			}
+		}, (dur + 0.4) * 1000);
 	}
 
 	/** Per-frame housekeeping (spire impact spatial tracking + reactor arc crackles). */

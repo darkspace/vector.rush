@@ -102,6 +102,7 @@ import {
 	DEFAULT_PICKUP_COUNT,
 	DEFAULT_SPEEDPAD_COUNT,
 	MAX_RESTORE_SPIRES,
+	MAX_ROUND_SPIRES,
 	MAX_WORMS_PER_ROUND,
 	WORM_FALL_DURATION_SEC,
 	WORM_STEP_ANIM_DURATION_SEC,
@@ -219,6 +220,8 @@ import {
 	createBirthdayDecorations,
 	isBirthdayEasterEggEnabled
 } from './birthdayDecor.js';
+import { Centerpieces } from './centerpieces.js';
+import { Greenery } from './greenery.js';
 import type { ActiveKeyCompassInfo } from './hudOverlay.js';
 import { CITY_VIEW_CAM_ALTITUDE, PERSP_FAR } from './cameras.js';
 import { soundFX } from './soundFX.js';
@@ -228,6 +231,8 @@ const _spireAudioPos = { x: 0, y: 0, z: 0 };
 // --------------------------------------------------------------------------------
 // Fast 3D Line-Segment Intersection Helpers for Camera Occlusion Cutout Broad-Phase
 // --------------------------------------------------------------------------------
+/** Spires on the floor at once: the final restore phase and the hunt rounds share them. */
+const SPIRE_POOL_SIZE = Math.max(MAX_RESTORE_SPIRES, MAX_ROUND_SPIRES);
 const LOS_CUTOUT_INNER_R = 12.0;
 const LOS_CUTOUT_OUTER_R = 30.0;
 const LOS_CUTOUT_MIN_OPACITY = 0.20;
@@ -623,10 +628,14 @@ interface GridWormVisual {
 	ringMats: MeshStandardMaterial[];
 	targetRing: Mesh;
 	targetRingMat: MeshBasicMaterial;
-	energyRings: Mesh[];
-	energyRingMat: MeshBasicMaterial;
 	lastDirX: number;
 	lastDirZ: number;
+}
+
+/** Rings of light that sweep up a white spire while it takes shape. */
+interface SpireRiseRings {
+	rings: Mesh[];
+	mat: MeshBasicMaterial;
 }
 
 const _wormP0 = new Vector3();
@@ -855,6 +864,9 @@ export class NeonCity {
 	private shortWallCells: ShortWallCell[] = [];
 	private powerCollectors: PowerCollectorVisual[] = [];
 	private birthdayDecor: BirthdayDecorationsSystem | null = null;
+	private readonly centerpieces = new Centerpieces();
+	private greenery: Greenery | null = null;
+	private viewCamera: Camera | null = null;
 	private readonly useBirthdayDecor: boolean = isBirthdayEasterEggEnabled();
 	private regionDropFrac: Float32Array = new Float32Array(TOTAL_GRID_SQUARES);
 	private regionPowerDown: Float32Array = new Float32Array(TOTAL_GRID_SQUARES);
@@ -906,6 +918,7 @@ export class NeonCity {
 	private restoreSpires: RestoreSpireState[] = [];
 	private worms: GridWormState[] = [];
 	private wormVisuals: GridWormVisual[] = [];
+	private spireRiseRings: SpireRiseRings[] = [];
 	private towerVisualHeight = POWER_TOWER_HEIGHT;
 	private secondTierVisualY = SECOND_TIER_HEIGHT;
 	private armDeployFrac = 0.0;
@@ -1126,6 +1139,11 @@ export class NeonCity {
 		return { collected, total: this.worms.length, activeSpireCount, activeWormCount };
 	}
 
+	/** True while any worm still falls or crawls, or any white spire is still inside a creature. */
+	public hasUncaughtWorms(): boolean {
+		return this.worms.some((w) => w.state === 'falling' || w.state === 'active' || w.state === 'held');
+	}
+
 	public syncWorms(
 		incomingWorms: readonly GridWormState[],
 		reason?: 'spawn' | 'step' | 'land' | 'lasso' | 'spire' | 'collect',
@@ -1180,10 +1198,10 @@ export class NeonCity {
 
 	private syncWormSpirePool(immediate = false): void {
 		let colorAttrDirty = false;
-		const byId = new Array<GridWormState | undefined>(MAX_WORMS_PER_ROUND);
+		const byId = new Array<GridWormState | undefined>(MAX_ROUND_SPIRES);
 		for (let i = 0; i < this.worms.length; i++) {
 			const w = this.worms[i];
-			if (w.id >= 0 && w.id < MAX_WORMS_PER_ROUND) {
+			if (w.id >= 0 && w.id < MAX_ROUND_SPIRES) {
 				byId[w.id] = w;
 			}
 		}
@@ -1201,7 +1219,13 @@ export class NeonCity {
 				vis.arcElapsed = 0.0;
 				vis.wormCollectedBy = 0;
 			}
-			if (w && (w.state === 'spire' || w.state === 'collected')) {
+			// A worm stands up to become its spire; one left by a creature grows out of the floor instead
+			const isRising = w !== undefined && w.state === 'transforming' && w.round !== 0;
+			if (w && (w.state === 'spire' || w.state === 'collected' || isRising)) {
+				if (isRising) {
+					vis.midRaceRising = true;
+					vis.riseElapsed = (w.transformElapsedSec / WORM_TRANSFORM_DURATION_SEC) * MINIGAME_SPIRE_RISE_DURATION;
+				}
 				const wx = gridToWorld(w.gx);
 				const wz = gridToWorld(w.gz);
 				const colSpec = POWER_COLLECTORS[w.round] ?? POWER_COLLECTORS[this.minigameRound];
@@ -1235,7 +1259,7 @@ export class NeonCity {
 					vis.arcStartY = 0.0;
 					vis.arcStartZ = wz;
 					vis.visible = true;
-					vis.flightSoundId = 3000 + this.minigameRound * MAX_WORMS_PER_ROUND + i;
+					vis.flightSoundId = 3000 + this.minigameRound * MAX_ROUND_SPIRES + i;
 					_spireAudioPos.x = wx;
 					_spireAudioPos.y = PICKUP_HEIGHT * 0.5;
 					_spireAudioPos.z = wz;
@@ -1721,20 +1745,24 @@ export class NeonCity {
 
 	public getActivePickupPlacements(
 		viewPlayerId = 0
-	): (PickupPlacement & { isSpire: boolean; color?: number })[] {
-		const active: (PickupPlacement & { isSpire: boolean; color?: number })[] = [];
+	): (PickupPlacement & { isSpire: boolean; color?: number; isPrey?: boolean; hint?: string })[] {
+		const active: ReturnType<NeonCity['getActivePickupPlacements']> = [];
 		if (this.reactorPhase === REACTOR_PHASE.WORM_ROUND_ACTIVE) {
 			for (let i = 0; i < this.worms.length; i++) {
 				const w = this.worms[i];
-				if (w.state === 'collected') continue;
+				if (w.state === 'collected' || w.state === 'held') continue;
+				// The spire left by a creature is worth heading for as soon as it starts to rise
+				const isSpire = w.state === 'spire' || w.round !== 0;
 				active.push({
-					id: (w.state === 'spire' ? 60000 : 60100) + w.id,
+					id: (isSpire ? 60000 : 60100) + w.id,
 					gx: w.gx,
 					gz: w.gz,
 					worldX: gridToWorld(w.gx),
 					worldZ: gridToWorld(w.gz),
 					isSpire: true,
-					color: w.state === 'spire' ? 0xffffff : 0xff7a18
+					color: isSpire ? 0xffffff : 0xff7a18,
+					isPrey: !isSpire,
+					hint: isSpire ? 'COLLECT WHITE SPIRES' : 'LASSO WORMS WITH CLOSED TRAILS'
 				});
 			}
 		} else if (this.reactorPhase === REACTOR_PHASE.RESTORE_SWITCHES_ACTIVE && viewPlayerId > 0) {
@@ -2259,6 +2287,9 @@ export class NeonCity {
 
 		// 3c. 12 Outer Center Power Collectors (one per perimeter square, Blender glTF)
 		this.createPowerCollectors();
+		this.group.add(this.centerpieces.group);
+		this.greenery = new Greenery(this.speedpadPlacements, footprints, this.shortWallCells, this.losCutoutUniforms);
+		this.group.add(this.greenery.group);
 
 		// 3d. Birthday Easter Egg (?bday=1): 4 "Happy Birthday to You" banners + 48 roof corner balloon bunches
 		if (this.useBirthdayDecor) {
@@ -4447,7 +4478,7 @@ export class NeonCity {
 			ringUpper: ringUpperGeom
 		};
 
-		// Colored Objective Spires Pool (up to 16 instances: 4 in perimeter mini-games, up to 16 in final restore phase)
+		// Objective Spires Pool: 4 in perimeter mini-games, the white ones of the hunt rounds, and the final restore phase
 		this.minigamePylonShaderMat = this.createMinigameSpirePylonShader();
 		this.minigameBeamShaderMat = this.createMinigameSpireBeamShader();
 		this.minigameJewelShaderMat = this.createMinigameSpireBeaconShader();
@@ -4456,10 +4487,10 @@ export class NeonCity {
 
 		const makeColoredInst = (geom: BufferGeometry, mat: ShaderMaterial, order: number): InstancedMesh => {
 			const gClone = geom.clone();
-			const colorAttr = new InstancedBufferAttribute(new Float32Array(MAX_RESTORE_SPIRES * 3), 3);
+			const colorAttr = new InstancedBufferAttribute(new Float32Array(SPIRE_POOL_SIZE * 3), 3);
 			gClone.setAttribute('aSpireColor', colorAttr);
 			this.minigameColorAttributes.push(colorAttr);
-			const im = new InstancedMesh(gClone, mat, MAX_RESTORE_SPIRES);
+			const im = new InstancedMesh(gClone, mat, SPIRE_POOL_SIZE);
 			im.renderOrder = order;
 			im.frustumCulled = false;
 			this.spiresGroup.add(im);
@@ -4476,7 +4507,7 @@ export class NeonCity {
 		this.minigameDynamicInstMeshes = [this.minigameRingLowerInst, this.minigameRingUpperInst];
 
 		this.minigameSpireInstances = [];
-		for (let i = 0; i < MAX_RESTORE_SPIRES; i++) {
+		for (let i = 0; i < SPIRE_POOL_SIZE; i++) {
 			this.minigameSpireInstances.push({
 				slot: i,
 				ownerId: 0,
@@ -4512,7 +4543,7 @@ export class NeonCity {
 	}
 
 	// --------------------------------------------------------------------------------
-	// Biological Slinky Grid Worms (16 pooled Blender SkinnedMesh instances)
+	// Biological Slinky Grid Worms (pooled Blender SkinnedMesh instances)
 	// --------------------------------------------------------------------------------
 	private createGridWorms(): void {
 		this.wormVisuals = [];
@@ -4520,6 +4551,26 @@ export class NeonCity {
 		targetRingGeom.rotateX(-Math.PI * 0.5);
 		const energyRingGeom = new TorusGeometry(1.18, 0.085, 10, 32);
 		energyRingGeom.rotateX(Math.PI * 0.5);
+
+		this.spireRiseRings = [];
+		for (let i = 0; i < MAX_ROUND_SPIRES; i++) {
+			const mat = new MeshBasicMaterial({
+				color: 0xffffff,
+				transparent: true,
+				opacity: 0.9,
+				blending: AdditiveBlending,
+				depthWrite: false
+			});
+			const rings: Mesh[] = [];
+			for (let r = 0; r < 3; r++) {
+				const ring = new Mesh(energyRingGeom, mat);
+				ring.visible = false;
+				ring.renderOrder = 5;
+				this.wormsGroup.add(ring);
+				rings.push(ring);
+			}
+			this.spireRiseRings.push({ rings, mat });
+		}
 
 		for (let i = 0; i < MAX_WORMS_PER_ROUND; i++) {
 			const root = cloneGltfScene('assets/meshes/gridWorm.gltf?v=worm_v1');
@@ -4576,22 +4627,6 @@ export class NeonCity {
 			targetRing.visible = false;
 			targetRing.renderOrder = 3;
 
-			const energyRingMat = new MeshBasicMaterial({
-				color: 0xffffff,
-				transparent: true,
-				opacity: 0.9,
-				blending: AdditiveBlending,
-				depthWrite: false
-			});
-			const energyRings: Mesh[] = [];
-			for (let r = 0; r < 3; r++) {
-				const rm = new Mesh(energyRingGeom, energyRingMat);
-				rm.visible = false;
-				rm.renderOrder = 5;
-				this.wormsGroup.add(rm);
-				energyRings.push(rm);
-			}
-
 			this.wormsGroup.add(root);
 			this.wormsGroup.add(targetRing);
 
@@ -4603,8 +4638,6 @@ export class NeonCity {
 				ringMats,
 				targetRing,
 				targetRingMat,
-				energyRings,
-				energyRingMat,
 				lastDirX: 1.0,
 				lastDirZ: 0.0
 			});
@@ -4696,21 +4729,26 @@ export class NeonCity {
 		this.wormsGroup.visible = inWormPhase;
 		if (!inWormPhase) return;
 
-		const byId = new Array<GridWormState | undefined>(MAX_WORMS_PER_ROUND);
+		const byId = new Array<GridWormState | undefined>(MAX_ROUND_SPIRES);
 		for (let i = 0; i < this.worms.length; i++) {
 			const w = this.worms[i];
-			if (w.id >= 0 && w.id < MAX_WORMS_PER_ROUND) {
+			if (w.id >= 0 && w.id < MAX_ROUND_SPIRES) {
 				byId[w.id] = w;
+				if (w.state === 'transforming') {
+					w.transformElapsedSec = Math.min(WORM_TRANSFORM_DURATION_SEC, w.transformElapsedSec + frameTime);
+				}
 			}
+		}
+		for (let i = 0; i < this.spireRiseRings.length; i++) {
+			this.updateSpireRiseRings(this.spireRiseRings[i], byId[i]);
 		}
 
 		for (let i = 0; i < this.wormVisuals.length; i++) {
 			const vis = this.wormVisuals[i];
 			const w = byId[i];
-			if (!w || w.state === 'spire' || w.state === 'collected') {
+			if (!w || w.round !== 0 || w.state === 'spire' || w.state === 'collected') {
 				vis.root.visible = false;
 				vis.targetRing.visible = false;
-				for (let r = 0; r < vis.energyRings.length; r++) vis.energyRings[r].visible = false;
 				continue;
 			}
 
@@ -4727,7 +4765,6 @@ export class NeonCity {
 				// Always show pulsing orange landing target ring while worm is scheduled/falling
 				vis.targetRing.visible = true;
 				vis.targetRing.position.set((gxX + prevX) * 0.5, 0.08, (gxZ + prevZ) * 0.5);
-				for (let r = 0; r < vis.energyRings.length; r++) vis.energyRings[r].visible = false;
 
 				if (dropSec < 0.0) {
 					vis.root.visible = false;
@@ -4761,7 +4798,6 @@ export class NeonCity {
 				this.setWormMaterialGlow(vis, 0.0);
 			} else if (w.state === 'active') {
 				vis.targetRing.visible = false;
-				for (let r = 0; r < vis.energyRings.length; r++) vis.energyRings[r].visible = false;
 				vis.root.visible = true;
 
 				if (w.stepAnimElapsedSec < WORM_STEP_ANIM_DURATION_SEC) {
@@ -4825,7 +4861,6 @@ export class NeonCity {
 			} else if (w.state === 'transforming') {
 				vis.targetRing.visible = false;
 				vis.root.visible = true;
-				w.transformElapsedSec = Math.min(WORM_TRANSFORM_DURATION_SEC, w.transformElapsedSec + frameTime);
 				const tu = MathUtils.clamp(w.transformElapsedSec / WORM_TRANSFORM_DURATION_SEC, 0.0, 1.0);
 				const standU = MathUtils.clamp(tu / 0.56, 0.0, 1.0);
 				const standSmooth = standU * standU * (3.0 - 2.0 * standU);
@@ -4857,19 +4892,24 @@ export class NeonCity {
 				_wormP1.set(tipX, tipY, tipZ);
 				this.poseWormOnBezier(vis, _wormP0, _wormC0, _wormC1, _wormP1, vis.lastDirX, vis.lastDirZ);
 				this.setWormMaterialGlow(vis, glowU);
-
-				// Rising radiant white transformation energy rings sweeping upward along the straightening worm
-				vis.energyRingMat.opacity = Math.sin(tu * Math.PI) * 0.92;
-				for (let r = 0; r < vis.energyRings.length; r++) {
-					const rm = vis.energyRings[r];
-					const phaseU = (tu * 1.65 + r * 0.33) % 1.0;
-					rm.visible = true;
-					rm.position.set(gxX, 0.35 + phaseU * (PICKUP_HEIGHT * 0.95), gxZ);
-					const sc = MathUtils.lerp(1.55, 0.45, phaseU) * (1.0 - 0.25 * tu);
-					rm.scale.set(sc, 1.0, sc);
-					rm.rotation.y = this.uTime * 5.0 + r * 2.1;
-				}
 			}
+		}
+	}
+
+	/** White rings sweeping upward along the straightening worm or the spire growing out of the floor. */
+	private updateSpireRiseRings(vis: SpireRiseRings, w: GridWormState | undefined): void {
+		const show = w !== undefined && w.state === 'transforming';
+		for (let r = 0; r < vis.rings.length; r++) vis.rings[r].visible = show;
+		if (!show) return;
+		const tu = MathUtils.clamp(w.transformElapsedSec / WORM_TRANSFORM_DURATION_SEC, 0.0, 1.0);
+		vis.mat.opacity = Math.sin(tu * Math.PI) * 0.92;
+		for (let r = 0; r < vis.rings.length; r++) {
+			const ring = vis.rings[r];
+			const phaseU = (tu * 1.65 + r * 0.33) % 1.0;
+			ring.position.set(gridToWorld(w.gx), 0.35 + phaseU * (PICKUP_HEIGHT * 0.95), gridToWorld(w.gz));
+			const sc = MathUtils.lerp(1.55, 0.45, phaseU) * (1.0 - 0.25 * tu);
+			ring.scale.set(sc, 1.0, sc);
+			ring.rotation.y = this.uTime * 5.0 + r * 2.1;
 		}
 	}
 
@@ -5730,8 +5770,10 @@ export class NeonCity {
 	// --------------------------------------------------------------------------------
 	// Frame Animation Update
 	// --------------------------------------------------------------------------------
-	public update(frameTime: number): void {
+	/** `viewCamera` decides which plants are drawn. */
+	public update(frameTime: number, viewCamera?: Camera): void {
 		this.uTime += frameTime;
+		if (viewCamera) this.viewCamera = viewCamera;
 
 		const TAU = Math.PI * 2;
 
@@ -6043,6 +6085,12 @@ export class NeonCity {
 				} else if (inWormActive) {
 					shouldShow = true;
 					targetY = 0.0;
+					if (inst.midRaceRising) {
+						inst.riseElapsed = Math.min(MINIGAME_SPIRE_RISE_DURATION, inst.riseElapsed + frameTime * (MINIGAME_SPIRE_RISE_DURATION / WORM_TRANSFORM_DURATION_SEC));
+						const riseU = inst.riseElapsed / MINIGAME_SPIRE_RISE_DURATION;
+						targetY = -(1.0 - riseU * riseU * (3.0 - 2.0 * riseU)) * (PICKUP_HEIGHT + 0.5);
+						if (riseU >= 1.0) inst.midRaceRising = false;
+					}
 				}
 			} else if (assignedUnclaimed && inst.targetReactorCore) {
 				if (inRestoreCine) {
@@ -7683,6 +7731,8 @@ export class NeonCity {
 			}
 		}
 
+		this.centerpieces.update(this.uTime, this.regionDropFrac, this.regionPowerDown);
+		if (this.viewCamera) this.greenery?.update(this.uTime, this.regionDropFrac, this.regionPowerDown, this.viewCamera);
 		if (this.birthdayDecor) {
 			this.birthdayDecor.update(this.uTime, this.regionDropFrac, this.regionPowerDown, immediate ? 0.0 : frameTime);
 		}
@@ -8343,9 +8393,9 @@ export class NeonCity {
 			for (let i = 0; i < this.wormVisuals.length; i++) {
 				this.wormVisuals[i].root.visible = false;
 				this.wormVisuals[i].targetRing.visible = false;
-				for (let r = 0; r < this.wormVisuals[i].energyRings.length; r++) {
-					this.wormVisuals[i].energyRings[r].visible = false;
-				}
+			}
+			for (let i = 0; i < this.spireRiseRings.length; i++) {
+				this.updateSpireRiseRings(this.spireRiseRings[i], undefined);
 			}
 		}
 		for (let i = 0; i < this.vehicleKeyVisuals.length; i++) {
@@ -8628,6 +8678,8 @@ export class NeonCity {
 			this.powerCollectors[c].christmasTree?.dispose();
 		}
 		disposeSharedChristmasTreeAssets();
+		this.centerpieces.dispose();
+		this.greenery?.dispose();
 		this.powerCollectors = [];
 		if (this.birthdayDecor) {
 			this.birthdayDecor.dispose();
@@ -8693,6 +8745,7 @@ export class NeonCity {
 		this.spiresGroup.clear();
 		this.wormsGroup.clear();
 		this.wormVisuals = [];
+		this.spireRiseRings = [];
 		this.worms = [];
 		this.group.clear();
 	}

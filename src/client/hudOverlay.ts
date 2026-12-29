@@ -48,11 +48,19 @@ export interface ActiveKeyCompassInfo {
 }
 
 export interface CompassPickupInfo {
+	id?: number;
 	worldX: number;
 	worldZ: number;
 	isSpire?: boolean;
 	color?: number;
+	/** Something to hunt. Only pointed at once no other entry is left. */
+	isPrey?: boolean;
+	/** What to do about it, shown under the round title while the pointer aims at it. */
+	hint?: string;
 }
+
+/** The pointer only moves to another target of the same rank once that one is this much closer (world units). */
+const OBJECTIVE_SWITCH_MARGIN = 8.0;
 
 function hexToCss(hex: number): string {
 	return '#' + Math.max(0, Math.min(0xffffff, hex)).toString(16).padStart(6, '0');
@@ -67,6 +75,7 @@ export class CompassHUD {
 	private ctx: CanvasRenderingContext2D | null = null;
 	private pickups: CompassPickupInfo[] = [];
 	private playerKey: ActiveKeyCompassInfo | null = null;
+	private objective: CompassPickupInfo | null = null;
 	private cylindricalWrapZ = true;
 	private readonly _radarPt = { x: 0, y: 0 };
 	private lastEdgeColor = '';
@@ -213,6 +222,35 @@ export class CompassHUD {
 		this.edgeIndicatorEl.classList.toggle('edge-indicator-hidden', !visible);
 	}
 
+	/** What to do about the current pointer target ('' when it needs no explanation). */
+	public getObjectiveHint(): string {
+		return this.playerKey === null ? (this.objective?.hint ?? '') : '';
+	}
+
+	/** Nearest entry, looking at prey only when there is nothing else. */
+	private pickObjective(localX: number, localZ: number): CompassPickupInfo | null {
+		let best: CompassPickupInfo | null = null;
+		let bestDist = Infinity;
+		for (let i = 0; i < this.pickups.length; i++) {
+			const p = this.pickups[i];
+			if (best && !best.isPrey && p.isPrey) continue;
+			const dx = p.worldX - localX;
+			let dz = p.worldZ - localZ;
+			if (this.cylindricalWrapZ) {
+				if (dz > 500.0) dz -= 1000.0;
+				else if (dz < -500.0) dz += 1000.0;
+			}
+			// The lists are rebuilt all the time, so the current target is recognized by its id
+			const isCurrent = p.id !== undefined && p.id === this.objective?.id;
+			const dist = Math.hypot(dx, dz) - (isCurrent ? OBJECTIVE_SWITCH_MARGIN : 0);
+			if (dist < bestDist || (best?.isPrey && !p.isPrey)) {
+				bestDist = dist;
+				best = p;
+			}
+		}
+		return best;
+	}
+
 	private updateEdgeObjectiveIndicator(
 		localX: number,
 		localZ: number,
@@ -222,13 +260,15 @@ export class CompassHUD {
 		rz: number,
 		hideEdgeIndicator: boolean
 	): void {
+		const objective = this.playerKey === null ? this.pickObjective(localX, localZ) : null;
+		this.objective = objective;
 		if (!this.edgeIndicatorEl || hideEdgeIndicator) {
 			this.resolvedObjectiveTarget.visible = false;
 			this.setEdgeIndicatorVisible(false);
 			return;
 		}
 
-		// Determine current objective: matching Vehicle Key takes priority; otherwise nearest active charge/spire
+		// Determine current objective: matching Vehicle Key takes priority; otherwise the picked charge/spire/creature
 		let targetX = 0;
 		let targetZ = 0;
 		let targetColor = '';
@@ -241,32 +281,14 @@ export class CompassHUD {
 			targetColorHex = this.playerKey.color;
 			targetColor = hexToCss(this.playerKey.color);
 			hasTarget = true;
-		} else if (this.pickups.length > 0) {
-			let bestDistSq = Infinity;
-			let bestIsSpire = false;
-			let bestColor: number | undefined;
-			for (let i = 0; i < this.pickups.length; i++) {
-				const p = this.pickups[i];
-				const dx = p.worldX - localX;
-				let dz = p.worldZ - localZ;
-				if (this.cylindricalWrapZ) {
-					if (dz > 500.0) dz -= 1000.0;
-					else if (dz < -500.0) dz += 1000.0;
-				}
-				const dSq = dx * dx + dz * dz;
-				if (dSq < bestDistSq) {
-					bestDistSq = dSq;
-					targetX = p.worldX;
-					targetZ = p.worldZ;
-					bestIsSpire = Boolean(p.isSpire);
-					bestColor = p.color;
-					hasTarget = true;
-				}
-			}
+		} else if (objective) {
+			targetX = objective.worldX;
+			targetZ = objective.worldZ;
+			hasTarget = true;
 			targetColorHex =
-				typeof bestColor === 'number' && bestColor > 0
-					? bestColor
-					: bestIsSpire
+				typeof objective.color === 'number' && objective.color > 0
+					? objective.color
+					: objective.isSpire
 						? 0xffffff
 						: 0xffd700;
 			targetColor = hexToCss(targetColorHex);
@@ -1760,6 +1782,8 @@ export class DerezHUD {
 	}
 }
 
+const WORM_ROUND_TITLES: readonly string[] = ['WORM HUNT', 'CENTIPEDES & LIGHT MOTHS', 'HUNTERS & JELLYFISH', 'STRIDERS & SHIELD CRABS'];
+
 export interface MinigameHUDState {
 	visible: boolean;
 	phase: REACTOR_PHASE;
@@ -1781,6 +1805,8 @@ export interface MinigameHUDState {
 	wormsTotal?: number;
 	wormsActiveCount?: number;
 	wormsSpireCount?: number;
+	/** What to do about the thing the objective pointer aims at, if it aims at anything. */
+	wormsHint?: string;
 }
 
 export class MinigameHUD {
@@ -1994,17 +2020,13 @@ export class MinigameHUD {
 			const total = state.wormsTotal ?? 0;
 			const collected = Math.max(0, Math.min(total, state.wormsCollected ?? 0));
 			const activeWorms = state.wormsActiveCount ?? 0;
-			const activeSpires = state.wormsSpireCount ?? 0;
-			title = `WORM HUNT — ${bounds ? bounds.quadrant : 'INNER'} QUADRANT`;
+			title = `${WORM_ROUND_TITLES[roundIdx]} — ${bounds ? bounds.quadrant : 'INNER'} QUADRANT`;
 			timerText = `${collected} / ${total}`;
 			statusText =
 				total > 0 && collected >= total
 					? 'RESTORING OUTER SECTORS...'
-					: activeWorms === 0 && activeSpires > 0
-						? 'COLLECT WHITE SPIRES'
-						: activeSpires > 0
-							? 'LASSO WORMS & COLLECT WHITE SPIRES'
-							: 'LASSO WORMS WITH CLOSED TRAILS';
+					: state.wormsHint ||
+						(activeWorms > 0 ? 'BEAT THE CREATURES FOR THEIR WHITE SPIRES' : 'COLLECT WHITE SPIRES');
 			showBar = true;
 			barPct = total > 0 ? Math.max(0, Math.min(100, (collected / total) * 100)) : 0;
 			this.lastCountdownBeepSec = -1;

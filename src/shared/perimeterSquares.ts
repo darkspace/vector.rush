@@ -20,6 +20,8 @@ export const INNER_SQUARE_COUNT = 4;
 export const CENTER_SQUARE_INDEX = 12; // First inner square index (12=NE, 13=SE, 14=SW, 15=NW)
 export const INNER_SQUARE_INDICES = [12, 13, 14, 15] as const;
 export const TOTAL_GRID_SQUARES = OUTER_SQUARE_COUNT + INNER_SQUARE_COUNT; // 16 (12 outer + 4 inner)
+/** The sculpture in the middle of each outer square blocks the cells up to this far from its center (3x3). */
+export const CENTERPIECE_RADIUS_GRID = 1;
 export const ALL_SQUARES_POWERED_MASK = (1 << TOTAL_GRID_SQUARES) - 1; // 0xffff
 
 /** Maps Worm Hunt / quadrant round (0=NE, 1=SE, 2=SW, 3=NW) to its inner square index (12..15). */
@@ -92,9 +94,13 @@ export const MINIGAME_INTRO_DURATION =
 export const MINIGAME_PARK_COUNTDOWN_DURATION = 3.0;
 export const MINIGAME_VEHICLE_FADE_DURATION = 1.0;
 
-/** Grid Worm Lasso Mini-Game constants (4 rounds, one before each quadrant spire mini-game). */
-export const WORMS_PER_PLAYER_BY_ROUND: readonly [number, number, number, number] = [2, 3, 4, 5];
-export const MAX_WORMS_PER_ROUND = 20; // 4 players x 5 worms max (round 4)
+/**
+ * Worm Hunt constants (4 rounds, one before each quadrant spire mini-game). Worms belong to
+ * round 1; creatureDefs.ts holds the creatures of the later rounds.
+ */
+export const WORMS_PER_PLAYER_BY_ROUND: readonly [number, number, number, number] = [2, 0, 0, 0];
+export const MAX_WORMS_PER_ROUND = 8; // 4 players x 2 worms
+export const MAX_ROUND_SPIRES = 24; // White spires in any round: 4 players x 6 (round 4)
 export function getWormsPerPlayerForRound(round: number): number {
 	const r = Math.max(0, Math.min(WORMS_PER_PLAYER_BY_ROUND.length - 1, round));
 	return WORMS_PER_PLAYER_BY_ROUND[r];
@@ -107,6 +113,11 @@ export const WORM_TRANSFORM_DURATION_SEC = 1.0; // Stand-straight-up transformat
 export const WORM_OUTRO_RESTORE_DURATION_SEC = 4.0; // Post-collection hold while final spire hits collector & inner square restores
 export const WORM_SPIRE_POINTS = 1000; // Base points on collecting a transformed white worm spire (scaled by speed + streak)
 export const WORM_HAZARD_CLEARANCE_GRID = 3; // Min grid intersections worms stay away from speedpads & fixed structures (spire collector)
+
+/** Seekers: one per rider in every Worm Hunt round; the one following you raises your trail limit to MAX_TRAIL_LENGTH. */
+export const MAX_SEEKERS = 4;
+export const SEEKER_BEFRIEND_RADIUS = 15.0; // Jump this close (world units, 3 grid squares) to a roaming Seeker and it follows you
+export const SEEKER_ROAM_SPEED = 9.0; // World units per second while gliding around on its own
 
 export interface WormInnerQuadrantBounds {
 	/** 0=NE, 1=SE, 2=SW, 3=NW (matches POWER_COLLECTORS[0..3] and mini-game round 0..3). */

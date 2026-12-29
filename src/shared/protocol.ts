@@ -6,6 +6,8 @@ requests and render the authoritative events and odometer samples broadcast here
 
 import {
 	ALL_SQUARES_POWERED_MASK,
+	FLOOR_TRAIL_LENGTH,
+	GRID_SPACING,
 	REACTOR_PHASE,
 	type CollisionReason,
 	type SwitchKeyState,
@@ -15,12 +17,12 @@ import {
 export { REACTOR_PHASE };
 export type { CollisionReason, SwitchKeyState, VehicleSpeedTier };
 
-export const PROTOCOL_VERSION = 3; // Manually bump when making breaking protocol changes
+export const PROTOCOL_VERSION = 4; // Manually bump when making breaking protocol changes
 export const WS_CLOSE_PROTOCOL_MISMATCH = 4001;
 
 export const BINARY_MSG_STATE_TICK = 0x01;
 export const STATE_TICK_HEADER_BYTES = 44;
-export const STATE_TICK_PLAYER_BYTES = 38;
+export const STATE_TICK_PLAYER_BYTES = 39;
 export const STATE_TICK_EVENT_BYTES = 25;
 
 export interface MinigameSpireState {
@@ -47,8 +49,10 @@ export interface RestoreSpireState {
 	collected: boolean;
 }
 
-export type GridWormPhase = 'falling' | 'active' | 'transforming' | 'spire' | 'collected';
+/** 'held': the white spire is still inside a living creature of rounds 2-4 and has no cell yet. */
+export type GridWormPhase = 'held' | 'falling' | 'active' | 'transforming' | 'spire' | 'collected';
 
+/** One white spire of a Worm Hunt round, from the worm or creature that holds it to its collection. */
 export interface GridWormState {
 	/** Slot index `0..15` (maps 1:1 to pooled spire slot once transformed). */
 	id: number;
@@ -86,6 +90,33 @@ export interface WormUpdateMsg {
 	reason?: 'spawn' | 'step' | 'land' | 'lasso' | 'spire' | 'collect';
 	/** Worm IDs affected by the current event (e.g. newly lassoed worms for transform SFX). */
 	eventIds?: number[];
+}
+
+/** A Seeker: glides along straight legs on its own, or follows `ownerId` (clients animate the following flight). */
+export interface SeekerState {
+	id: number;
+	/** Player it is following (0 while roaming). */
+	ownerId: number;
+	/** Current roaming leg in world units. */
+	fromX: number;
+	fromZ: number;
+	toX: number;
+	toZ: number;
+	legElapsedSec: number;
+	legDurationSec: number;
+}
+
+export type SeekerUpdateReason = 'spawn' | 'roam' | 'befriend' | 'lost';
+
+export interface SeekerEvent {
+	reason: SeekerUpdateReason;
+	seekerId: number;
+}
+
+export interface SeekerUpdateMsg {
+	type: 'seeker_update';
+	seekers: SeekerState[];
+	events: SeekerEvent[];
 }
 
 export interface SessionSummaryPlayerStats {
@@ -259,8 +290,8 @@ export interface PlayerSnapshot {
 	collisionReason: CollisionReason;
 	speedpadBoosted?: boolean;
 	trailLengthLimit?: number;
-	/** True while within WORM_NEAR_TRAIL_RADIUS of a live worm (trail limit raised to 100). */
-	nearWorm?: boolean;
+	/** Length the trail limit is moving toward (Seekers raise it; speedpads, Light Moths and Hunters lower it). */
+	trailTarget?: number;
 	trailSegments: TrailSegmentSnapshot[];
 	score: number;
 }
@@ -287,7 +318,7 @@ export interface PlayerTickState {
 	score: number;
 	finishedMinigame?: boolean;
 	braking?: boolean;
-	nearWorm?: boolean;
+	trailTarget?: number;
 }
 
 /**
@@ -536,7 +567,7 @@ export function writeStateTickPlayer(
 	dist: number,
 	finishedMinigame = false,
 	braking = false,
-	nearWorm = false
+	trailTarget = FLOOR_TRAIL_LENGTH
 ): void {
 	const turnCount = turnQueue.length > 2 ? 2 : turnQueue.length;
 	const t0 = turnCount > 0 ? encodeSignedDir(turnQueue[0]) : 0;
@@ -551,8 +582,7 @@ export function writeStateTickPlayer(
 		((t0 & 0x03) << 9) |
 		((t1 & 0x03) << 11) |
 		(finishedMinigame ? 0x2000 : 0) |
-		(braking ? 0x4000 : 0) |
-		(nearWorm ? 0x8000 : 0);
+		(braking ? 0x4000 : 0);
 
 	view.setUint8(offset, playerId);
 	view.setUint8(offset + 1, state);
@@ -566,6 +596,7 @@ export function writeStateTickPlayer(
 	view.setUint32(offset + 22, lastSeq >>> 0, true);
 	view.setUint32(offset + 26, score < 0 ? 0 : (score >>> 0), true);
 	view.setFloat64(offset + 30, dist, true);
+	view.setUint8(offset + 38, Math.round(trailTarget / GRID_SPACING));
 }
 
 export function writeStateTickEvent(
@@ -690,7 +721,7 @@ export function decodeStateTickBinary(view: DataView, byteLength: number): State
 			dist: view.getFloat64(pOff + 30, true),
 			finishedMinigame: (flags & 0x2000) !== 0,
 			braking: (flags & 0x4000) !== 0,
-			nearWorm: (flags & 0x8000) !== 0
+			trailTarget: view.getUint8(pOff + 38) * GRID_SPACING
 		});
 	}
 

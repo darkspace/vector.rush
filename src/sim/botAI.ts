@@ -40,12 +40,20 @@ import {
 	REACTOR_PHASE,
 	applyTurn,
 	getSwitchPlacementsForPhase,
+	GRID_SPACING,
 	gridToWorld,
 	isGridInReactorNoTrailZone,
 	isSwitchPhase,
-	relativeTurnTo
+	NON_PLAYER_ADJUSTED_SPEED,
+	relativeTurnTo,
+	SEEKER_BEFRIEND_RADIUS,
+	worldToGrid
 } from '../shared/gridDefs.js';
-import { type GridWormState, VEHICLE_STATE } from '../shared/protocol.js';
+import { type CreatureState, ROUND_CREATURES } from '../shared/creatureDefs.js';
+import { type GridWormState, type SeekerState, VEHICLE_STATE } from '../shared/protocol.js';
+import { CreatureHunter, getCreatureLassoTargets, type HuntMemory, type LassoTarget } from './botHunt.js';
+import { distToBox, HuntReservations } from './huntReservations.js';
+import { SeekerField } from './seekers.js';
 
 const BLOCK_GROUND = GROUND_VEHICLE_MASK | OBSTACLE_LOW_BIT | OBSTACLE_TALL_BIT | POWER_TOWER_BIT;
 const BLOCK_AIR = AIR_VEHICLE_MASK | OBSTACLE_TALL_BIT | POWER_TOWER_BIT;
@@ -78,6 +86,9 @@ const INF_DIST = 999999;
 const SAFE_SURVIVAL_CELLS = 45;
 const OTHER_BOT_TIME_PENALTY = 45 * STEP_COST;
 const HYSTERESIS_TIME_BONUS = 6 * STEP_COST;
+/** Intersections a bot spends going after a Seeker before hunting worms without one, and how long it then leaves it. */
+const SEEKER_CHASE_MAX_STEPS = 60;
+const SEEKER_CHASE_REST_STEPS = 80;
 const MAX_SAFE_BACKWARD_PROBES = 6;
 const MAX_SACRIFICE_BACKWARD_PROBES = 4;
 const MAX_ASTAR_POPS_PRIMARY = 7000;
@@ -160,6 +171,8 @@ export interface BotReadOnlyPlayer {
 	state: VEHICLE_STATE;
 	gridState: GridVehicleState;
 	trailSegments: { length: number };
+	/** When (in wall-clock milliseconds) this player last steered, jumped or changed speed. */
+	readonly lastInputTime?: number;
 }
 
 export interface BotReadOnlySession {
@@ -175,9 +188,17 @@ export interface BotReadOnlySession {
 	getMinigameSpireForPlayer?(playerId: number): { slot: number; gx: number; gz: number; worldX: number; worldZ: number; color: number } | null;
 	getRestoreSpiresForPlayer?(playerId: number): readonly { id: number; gx: number; gz: number; worldX: number; worldZ: number }[];
 	readonly worms?: readonly GridWormState[];
+	readonly seekers?: readonly SeekerState[];
+	readonly creatures?: readonly CreatureState[];
+	/** Whether the loop that froze a centipede half is still closed. */
+	isCreatureLoopStillClosed?(creatureId: number): boolean;
+	/** Running mini-game or Worm Hunt round (0..3). */
+	readonly minigameRound: number;
+	/** Simulated seconds since the session began. */
+	readonly simTimeSec: number;
 }
 
-interface BotMemory {
+interface BotMemory extends HuntMemory {
 	targetType: 'spire' | 'magnetic' | 'switch' | 'wander';
 	targetIndex: number;
 	targetGX: number;
@@ -198,14 +219,17 @@ interface BotMemory {
 	wanderGX: number;
 	wanderGZ: number;
 	wanderTicks: number;
-	lassoWormId: number;
-	targetWormId: number;
 	lassoCW: 1 | -1;
 	lassoRx0: number;
 	lassoRx1: number;
 	lassoRz0: number;
 	lassoRz1: number;
 	lassoSteps: number;
+	/** Free Seeker being approached (-1 = none), the cell where the bot expects to meet it, and steps spent on it. */
+	targetSeekerId: number;
+	seekerMeetGX: number;
+	seekerMeetGZ: number;
+	seekerSteps: number;
 }
 
 interface PickupCandidate {
@@ -257,6 +281,10 @@ const activePickupStamp = new Int32Array(NUM_CELLS);
 const activePickupKind = new Uint8Array(NUM_CELLS); // 1 = spire, 2 = magnetic
 const activePickupCandIdx = new Int32Array(NUM_CELLS);
 let globalPickupToken = 1;
+// Cells around whatever is reserved for a player: open to CPU riders, but at a price per cell
+const KEEP_OUT_STEP_COST = 3 * STEP_COST;
+const keepOutStamp = new Int32Array(NUM_CELLS);
+let globalKeepOutToken = 1;
 const BOT_CANON_SPAN = GRID_SIZE - 1; // 200 distinct Z intersections on cylindrical seam (0 === 200)
 
 function canonCoord(g: number, wrapZ: boolean): number {
@@ -426,6 +454,8 @@ function nextObsToken(): number {
 
 export class BotAIController {
 	private memories: Map<number, BotMemory> = new Map<number, BotMemory>();
+	private readonly reservations = new HuntReservations();
+	private readonly hunter = new CreatureHunter(this, this.reservations);
 	private curObsToken = 0;
 	private lastBackwardPops = 0;
 
@@ -446,9 +476,12 @@ export class BotAIController {
 			mem.lastDecidedGX = -1;
 			mem.lastDecidedGZ = -1;
 			mem.lastDecidedJumpStep = -1;
-			mem.lassoWormId = -1;
-			mem.targetWormId = -1;
+			mem.lassoTargetId = -1;
+			mem.huntTargetId = -1;
 			mem.lassoSteps = 0;
+			mem.mothPassSteps = 0;
+			mem.targetSeekerId = -1;
+			mem.seekerSteps = 0;
 		}
 	}
 
@@ -476,14 +509,23 @@ export class BotAIController {
 				wanderGX: 50 + ((playerId * 37) % 100),
 				wanderGZ: 50 + ((playerId * 53) % 100),
 				wanderTicks: 0,
-				lassoWormId: -1,
-				targetWormId: -1,
+				lassoTargetId: -1,
+				huntTargetId: -1,
 				lassoCW: 1,
 				lassoRx0: 0,
 				lassoRx1: 0,
 				lassoRz0: 0,
 				lassoRz1: 0,
-				lassoSteps: 0
+				lassoSteps: 0,
+				huntClaim: 0,
+				retreatGX: -1,
+				retreatGZ: -1,
+				mothPassSteps: 0,
+				lassoStage: 0,
+				targetSeekerId: -1,
+				seekerMeetGX: 0,
+				seekerMeetGZ: 0,
+				seekerSteps: 0
 			};
 			this.memories.set(playerId, mem);
 		}
@@ -543,6 +585,8 @@ export class BotAIController {
 		mem.lastDecidedGZ = az;
 		mem.lastDecidedJumpStep = gs.jumpStep;
 
+		globalKeepOutToken++; // Nobody's until the hunt says otherwise
+
 		// Gather all remaining Spires, Mini-Game Colored Spires, Magnetic Charges, and active Floor Switches
 		const availableSpires = session.getAvailableSpires();
 		const activeSpires: PickupPlacement[] = [];
@@ -579,11 +623,18 @@ export class BotAIController {
 			}
 		} else if (session.reactorPhase === REACTOR_PHASE.WORM_ROUND_ACTIVE && session.worms && session.worms.length > 0) {
 			const worms = session.worms;
+			this.reservations.update(session);
+			this.reservations.forEachKeepOutCell((gx, gz) => {
+				if (arena.inBounds(gx, gz)) keepOutStamp[gz * GRID_SIZE + gx] = globalKeepOutToken;
+			});
+			// Caught in the middle of it: look for the way out again soon
+			if (mem.stepsSinceReplan >= 3 && this.reservations.isKeepOut(ax, az)) mem.stepsSinceReplan = 999;
+			const hasCreatures = (ROUND_CREATURES[session.minigameRound] ?? []).length > 0;
 			const pushWhiteSpires = (): boolean => {
 				let found = false;
 				for (let i = 0; i < worms.length; i++) {
 					const w = worms[i];
-					if (w.state === 'spire') {
+					if (w.state === 'spire' && !this.isWormOffLimits(w)) {
 						found = true;
 						activeSpires.push({
 							id: 9200 + w.id,
@@ -622,29 +673,62 @@ export class BotAIController {
 				}
 			};
 
-			// Priority 1: Continue or initiate a lasso around an uncrowded active worm
-			let hasActiveWorm = false;
-			for (let i = 0; i < worms.length; i++) {
-				if (worms[i].state === 'active') {
-					hasActiveWorm = true;
-					break;
+			const lassoTargets = hasCreatures ? getCreatureLassoTargets(session, this.reservations) : this.getWormLassoTargets(worms);
+			if (mem.lassoTargetId >= 0 && !lassoTargets.some((t) => t.id === mem.lassoTargetId)) {
+				// Beaten meanwhile, or left to a player
+				mem.lassoTargetId = -1;
+				mem.lassoSteps = 0;
+			}
+
+			if (hasCreatures) {
+				const maneuver = this.hunter.tryManeuver(session, player, mem, ax, az);
+				if (maneuver) {
+					mem.lastReactorPhase = session.reactorPhase;
+					return maneuver;
 				}
 			}
-			if (hasActiveWorm && !gs.airborne) {
-				const lassoReq = this.tryWormLassoMove(session, player, mem, ax, az, worms);
+
+			// Priority 0: Without a Seeker (and not mid-lasso), go and win one over first: its longer trail makes lassos easier
+			const seeker = this.pickSeekerForBot(session, player, mem, ax, az, worms);
+			if (seeker) {
+				const jumpReq = this.tryBefriendJump(session, player, seeker, ax, az);
+				if (jumpReq) {
+					mem.lastReactorPhase = session.reactorPhase;
+					return jumpReq;
+				}
+				this.updateSeekerMeetCell(mem, seeker, ax, az);
+			}
+
+			// Priority 1: Continue or initiate a lasso around an uncrowded active worm
+			const hasActiveWorm = !hasCreatures && lassoTargets.length > 0;
+			if (lassoTargets.length > 0 && !gs.airborne && !seeker) {
+				const lassoReq = this.tryLassoMove(session, player, mem, ax, az, lassoTargets);
 				if (lassoReq) {
-					mem.targetWormId = mem.lassoWormId;
+					mem.huntTargetId = mem.lassoTargetId;
 					mem.lastReactorPhase = session.reactorPhase;
 					return lassoReq;
 				}
 			}
 
 			// Priority 2: Target an uncrowded active worm (skipping worms another vehicle is already near/circling)
-			const uncrowdedActive = hasActiveWorm
+			const uncrowdedActive = hasActiveWorm && !seeker
 				? this.pickTargetWormForBot(session, player.playerId, mem, ax, az, worms, 'active')
 				: null;
-			if (uncrowdedActive) {
-				mem.targetWormId = uncrowdedActive.id;
+			if (seeker) {
+				mem.huntTargetId = -1;
+				activeSpires.push({
+					id: 9500 + seeker.id,
+					gx: mem.seekerMeetGX,
+					gz: mem.seekerMeetGZ,
+					worldX: gridToWorld(mem.seekerMeetGX),
+					worldZ: gridToWorld(mem.seekerMeetGZ)
+				});
+			} else if (hasCreatures) {
+				for (const g of this.hunter.pickGoals(session, player, mem, ax, az, worms, this.getLoopLimit(gs))) {
+					activeSpires.push({ ...g, worldX: gridToWorld(g.gx), worldZ: gridToWorld(g.gz) });
+				}
+			} else if (uncrowdedActive) {
+				mem.huntTargetId = uncrowdedActive.id;
 				const rx0 = Math.min(uncrowdedActive.gx, uncrowdedActive.prevGX) - 1;
 				const rx1 = Math.max(uncrowdedActive.gx, uncrowdedActive.prevGX) + 1;
 				const rz0 = Math.min(uncrowdedActive.gz, uncrowdedActive.prevGZ) - 1;
@@ -672,24 +756,37 @@ export class BotAIController {
 					}
 				}
 			} else {
-				mem.lassoWormId = -1;
+				mem.lassoTargetId = -1;
 				mem.lassoSteps = 0;
-				mem.targetWormId = -1;
+				mem.huntTargetId = -1;
 				// Priority 3: If all active worms are already covered by another vehicle (or none active),
 				// target available white worm spires, or else stage near an uncrowded falling/transforming worm.
 				const hasWhiteSpire = pushWhiteSpires();
 				if (!hasWhiteSpire) {
 					const pendingWorm = this.pickTargetWormForBot(session, player.playerId, mem, ax, az, worms, 'pending');
 					if (pendingWorm) {
-						mem.targetWormId = pendingWorm.id;
+						mem.huntTargetId = pendingWorm.id;
 						pushWaitCellForWorm(pendingWorm);
 					}
 				}
 			}
-		} else if (mem.lassoWormId >= 0 || mem.targetWormId >= 0) {
-			mem.lassoWormId = -1;
-			mem.targetWormId = -1;
+
+			// Everything left is reserved for a player: wait somewhere out of the way
+			if (activeSpires.length === 0) {
+				const spot = this.reservations.pickRetreat(mem, ax, az, (gx, gz) => this.hunter.isFree(session, gx, gz));
+				if (spot) {
+					activeSpires.push({ id: 9700, gx: spot[0], gz: spot[1], worldX: gridToWorld(spot[0]), worldZ: gridToWorld(spot[1]) });
+				}
+			} else {
+				mem.retreatGX = -1;
+			}
+		} else if (mem.lassoTargetId >= 0 || mem.huntTargetId >= 0 || mem.targetSeekerId >= 0) {
+			mem.lassoTargetId = -1;
+			mem.huntTargetId = -1;
 			mem.lassoSteps = 0;
+			mem.mothPassSteps = 0;
+			mem.targetSeekerId = -1;
+			mem.seekerSteps = 0;
 		}
 
 		const obsToken = nextObsToken();
@@ -1646,6 +1743,8 @@ export class BotAIController {
 		};
 
 		const targetCell = canonCellIdx(targetGX, targetGZ, toroidal);
+		const keepOutToken = globalKeepOutToken;
+		const keepOutCost = (c: number): number => (keepOutStamp[c] === keepOutToken ? KEEP_OUT_STEP_COST : 0);
 
 		// 1. Seed ground arrival at target (for Spires when targetCell is clear on ground)
 		if (isSpire && isGroundClearOrStart(targetCell)) {
@@ -1777,7 +1876,7 @@ export class BotAIController {
 
 				// A. Ground straight / 90-degree turn predecessors
 				if (g + prevSegCost <= maxBucket && isGroundClearOrStart(prevCell)) {
-					const nd = g + prevSegCost;
+					const nd = g + prevSegCost + keepOutCost(prevCell);
 					const base = prevCell << 2;
 					enqueue(base | ndir, nd, true);
 					if (nd + TURN_COST <= maxBucket) {
@@ -1807,6 +1906,7 @@ export class BotAIController {
 						} else {
 							strafeDist = g + 6 * STEP_COST;
 						}
+						strafeDist += keepOutCost(preStrafeCell);
 						if (strafeDist <= maxBucket) {
 							enqueue((preStrafeCell << 2) | ndir, strafeDist, false);
 						}
@@ -1850,7 +1950,7 @@ export class BotAIController {
 											((matrix[c1] & OBSTACLE_LOW_BIT) !== 0 && activeObsStamp[c1] === obsToken) ||
 											((matrix[c2] & OBSTACLE_LOW_BIT) !== 0 && activeObsStamp[c2] === obsToken) ||
 											((matrix[c3] & OBSTACLE_LOW_BIT) !== 0 && activeObsStamp[c3] === obsToken);
-										const jd = g + c0Cost + c1Cost + c2Cost + c3Cost + (hasMag ? 0 : 1);
+										const jd = g + c0Cost + c1Cost + c2Cost + c3Cost + keepOutCost(c2) * 4 + (hasMag ? 0 : 1);
 										if (jd <= maxBucket) {
 											const base0 = c0 << 2;
 											enqueue(base0 | ndir, jd, true);
@@ -1893,7 +1993,7 @@ export class BotAIController {
 											((matrix[c2] & OBSTACLE_LOW_BIT) !== 0 && activeObsStamp[c2] === obsToken) ||
 											((matrix[c3] & OBSTACLE_LOW_BIT) !== 0 && activeObsStamp[c3] === obsToken);
 										const jdTurn =
-											g + l0Cost + l1Cost + c2Cost + c3Cost + TURN_COST + (hasMagTurn ? 0 : 1);
+											g + l0Cost + l1Cost + c2Cost + c3Cost + keepOutCost(c2) * 4 + TURN_COST + (hasMagTurn ? 0 : 1);
 										if (jdTurn <= maxBucket) {
 											const baseL0 = l0 << 2;
 											enqueue(baseL0 | d1, jdTurn, false);
@@ -2486,6 +2586,8 @@ export class BotAIController {
 					}
 				}
 
+				if (keepOutStamp[checkCanon] === globalKeepOutToken) stepStyle -= KEEP_OUT_STEP_COST * (100 / STEP_COST);
+
 				const segTimeCost = postOnPad ? SPEEDPAD_STEP_COST : STEP_COST;
 				const nextPathCost = pathCost + segTimeCost;
 
@@ -2616,34 +2718,65 @@ export class BotAIController {
 		}
 	}
 
-	private getChebyshevDistToWorm(gx: number, gz: number, w: GridWormState): number {
-		const dHead = Math.max(Math.abs(gx - w.gx), Math.abs(gz - w.gz));
-		const dTail = Math.max(Math.abs(gx - w.prevGX), Math.abs(gz - w.prevGZ));
-		return Math.min(dHead, dTail);
+	private getWormLassoTarget(w: GridWormState): LassoTarget {
+		return {
+			id: w.id,
+			x0: Math.min(w.gx, w.prevGX),
+			x1: Math.max(w.gx, w.prevGX),
+			z0: Math.min(w.gz, w.prevGZ),
+			z1: Math.max(w.gz, w.prevGZ),
+			yieldCells: 5,
+			stage: 0,
+			wait: false
+		};
+	}
+
+	/** Whether a worm or white spire is to be left to a player. */
+	private isWormOffLimits(w: GridWormState): boolean {
+		return this.reservations.isReserved(w.id) || this.reservations.isKeepOut(w.gx, w.gz);
+	}
+
+	private getWormLassoTargets(worms: readonly GridWormState[]): LassoTarget[] {
+		return worms.filter((w) => w.state === 'active' && !this.isWormOffLimits(w)).map((w) => this.getWormLassoTarget(w));
+	}
+
+	/** Half the perimeter (in cells) of the largest loop this rider can close with the trail it has. */
+	private getLoopLimit(gs: GridVehicleState): number {
+		const cells = gs.getTrailTarget() / GRID_SPACING;
+		return cells >= 20 ? 9 : cells >= 17 ? 8 : cells >= 14 ? 6 : 5;
+	}
+
+	public getOtherHuntClaims(session: BotReadOnlySession, selfPlayerId: number): ReadonlyMap<number, number> {
+		const claims = new Map<number, number>();
+		for (const [otherId, other] of this.memories.entries()) {
+			if (otherId === selfPlayerId || other.huntTargetId < 0 || !session.players.has(otherId)) continue;
+			claims.set(other.huntTargetId, Math.max(other.huntClaim, claims.get(other.huntTargetId) ?? 0));
+		}
+		return claims;
 	}
 
 	/**
-	 * Returns true when another active driving vehicle (human or bot) is already near worm `w`
+	 * Returns true when another active driving vehicle (human or bot) is already near target `t`
 	 * (within `nearRadius` grid intersections) or already locked onto lassoing it with higher priority,
-	 * so this bot yields and targets another worm or white spire instead of clustering around it.
+	 * so this bot yields and targets another one or a white spire instead of clustering around it.
 	 */
-	private isWormCrowdedByOther(
+	private isCrowdedByOther(
 		session: BotReadOnlySession,
 		selfPlayerId: number,
 		selfMem: BotMemory,
 		ax: number,
 		az: number,
-		w: GridWormState,
+		t: LassoTarget,
 		nearRadius = 5
 	): boolean {
-		const myDist = this.getChebyshevDistToWorm(ax, az, w);
-		const iAmLocked = selfMem.lassoWormId === w.id;
+		const myDist = distToBox(ax, az, t);
+		const iAmLocked = selfMem.lassoTargetId === t.id;
 		for (const other of session.players.values()) {
 			if (other.playerId === selfPlayerId || other.state !== VEHICLE_STATE.DRIVING) continue;
 			if (other.finishedMinigame || other.gridState.collided) continue;
-			const otherDist = this.getChebyshevDistToWorm(other.gridState.gx, other.gridState.gz, w);
+			const otherDist = distToBox(other.gridState.gx, other.gridState.gz, t);
 			const otherMem = other.isBot ? this.memories.get(other.playerId) : undefined;
-			const otherLocked = Boolean(otherMem && otherMem.lassoWormId === w.id);
+			const otherLocked = Boolean(otherMem && otherMem.lassoTargetId === t.id);
 
 			if (otherLocked) {
 				if (!iAmLocked) return true;
@@ -2680,8 +2813,8 @@ export class BotAIController {
 		const targetedByOther = new Set<number>();
 		for (const [otherId, otherMem] of this.memories.entries()) {
 			if (otherId === playerId) continue;
-			if (otherMem.lassoWormId >= 0) targetedByOther.add(otherMem.lassoWormId);
-			if (otherMem.targetWormId >= 0) targetedByOther.add(otherMem.targetWormId);
+			if (otherMem.lassoTargetId >= 0) targetedByOther.add(otherMem.lassoTargetId);
+			if (otherMem.huntTargetId >= 0) targetedByOther.add(otherMem.huntTargetId);
 		}
 
 		let best: GridWormState | null = null;
@@ -2690,8 +2823,8 @@ export class BotAIController {
 		for (let i = 0; i < worms.length; i++) {
 			const w = worms[i];
 			if (mode === 'active') {
-				if (w.state !== 'active') continue;
-				if (this.isWormCrowdedByOther(session, playerId, selfMem, ax, az, w, 5)) continue;
+				if (w.state !== 'active' || this.isWormOffLimits(w)) continue;
+				if (this.isCrowdedByOther(session, playerId, selfMem, ax, az, this.getWormLassoTarget(w), 5)) continue;
 				const dist = Math.abs(w.gx - ax) + Math.abs(w.gz - az);
 				const spreadPenalty = targetedByOther.has(w.id) ? 28 : 0;
 				const score = dist + spreadPenalty;
@@ -2700,8 +2833,8 @@ export class BotAIController {
 					best = w;
 				}
 			} else {
-				if (w.state !== 'falling' && w.state !== 'transforming') continue;
-				if (this.isWormCrowdedByOther(session, playerId, selfMem, ax, az, w, 4)) continue;
+				if ((w.state !== 'falling' && w.state !== 'transforming') || this.isWormOffLimits(w)) continue;
+				if (this.isCrowdedByOther(session, playerId, selfMem, ax, az, this.getWormLassoTarget(w), 4)) continue;
 				const dist = Math.abs(w.gx - ax) + Math.abs(w.gz - az);
 				const remWait =
 					w.state === 'transforming'
@@ -2717,6 +2850,113 @@ export class BotAIController {
 		}
 
 		return best;
+	}
+
+	/**
+	 * The free Seeker this bot should approach, or null when it already has one, is mid-lasso, has no worms
+	 * left to lasso, or has spent SEEKER_CHASE_MAX_STEPS on it (it then hunts without one for a while).
+	 */
+	private pickSeekerForBot(
+		session: BotReadOnlySession,
+		player: BotReadOnlyPlayer,
+		mem: BotMemory,
+		ax: number,
+		az: number,
+		worms: readonly GridWormState[]
+	): SeekerState | null {
+		const seekers = session.seekers;
+		const busy =
+			!seekers ||
+			seekers.length === 0 ||
+			mem.lassoTargetId >= 0 ||
+			seekers.some((s) => s.ownerId === player.playerId) ||
+			// The Hunters of round 3 only chase a Seeker off again, and nothing there needs a long trail
+			session.minigameRound === 2 ||
+			!worms.some((w) => w.state === 'falling' || w.state === 'active' || w.state === 'held');
+		if (busy) {
+			mem.targetSeekerId = -1;
+			mem.seekerSteps = 0;
+			return null;
+		}
+		mem.seekerSteps++;
+		if (mem.seekerSteps > SEEKER_CHASE_MAX_STEPS) {
+			mem.targetSeekerId = -1;
+			if (mem.seekerSteps < SEEKER_CHASE_MAX_STEPS + SEEKER_CHASE_REST_STEPS) return null;
+			mem.seekerSteps = 1;
+		}
+
+		const px = gridToWorld(ax);
+		const pz = gridToWorld(az);
+		let best: SeekerState | null = null;
+		let bestDist = Infinity;
+		for (let i = 0; i < seekers!.length; i++) {
+			const s = seekers![i];
+			if (s.ownerId > 0 || this.reservations.isSeekerReserved(s.id)) continue;
+			if (this.reservations.isKeepOut(worldToGrid(SeekerField.roamX(s)), worldToGrid(SeekerField.roamZ(s)))) continue;
+			let takenByOther = false;
+			for (const [otherId, otherMem] of this.memories.entries()) {
+				if (otherId !== player.playerId && otherMem.targetSeekerId === s.id && session.players.has(otherId)) {
+					takenByOther = true;
+					break;
+				}
+			}
+			if (takenByOther) continue;
+			const dist =
+				Math.abs(SeekerField.roamX(s) - px) +
+				Math.abs(SeekerField.roamZ(s) - pz) -
+				(s.id === mem.targetSeekerId ? 25 : 0);
+			if (dist < bestDist) {
+				bestDist = dist;
+				best = s;
+			}
+		}
+		if (best && best.id !== mem.targetSeekerId) {
+			mem.targetSeekerId = best.id;
+			mem.seekerMeetGX = -1;
+		}
+		return best;
+	}
+
+	/** Jumps from the approaching intersection when the Seeker is comfortably inside its befriend radius. */
+	private tryBefriendJump(
+		session: BotReadOnlySession,
+		player: BotReadOnlyPlayer,
+		seeker: SeekerState,
+		ax: number,
+		az: number
+	): DriveRequest | null {
+		const gs = player.gridState;
+		if (gs.airborne) return null;
+		const dx = SeekerField.roamX(seeker) - gridToWorld(ax);
+		const dz = SeekerField.roamZ(seeker) - gridToWorld(az);
+		if (Math.hypot(dx, dz) > SEEKER_BEFRIEND_RADIUS - 2.0) return null;
+		for (const turnDir of [0, 1, -1] as const) {
+			const dir = turnDir === 0 ? gs.cardinalDir : applyTurn(gs.cardinalDir, turnDir);
+			if (this.isSafeLassoJump(session, player.playerId, ax, az, dir)) {
+				return { turnDir, targetDir: null, jump: true };
+			}
+		}
+		return null;
+	}
+
+	/** Aims at where the Seeker's current glide will be when the bot gets there, keeping the old aim while it is still close. */
+	private updateSeekerMeetCell(mem: BotMemory, s: SeekerState, ax: number, az: number): void {
+		const px = gridToWorld(ax);
+		const pz = gridToWorld(az);
+		let mx = SeekerField.roamX(s);
+		let mz = SeekerField.roamZ(s);
+		for (let pass = 0; pass < 2; pass++) {
+			const eta = (Math.abs(mx - px) + Math.abs(mz - pz)) / NON_PLAYER_ADJUSTED_SPEED;
+			const u = Math.min(1, (s.legElapsedSec + eta) / s.legDurationSec);
+			mx = s.fromX + (s.toX - s.fromX) * u;
+			mz = s.fromZ + (s.toZ - s.fromZ) * u;
+		}
+		const gx = worldToGrid(mx);
+		const gz = worldToGrid(mz);
+		if (mem.seekerMeetGX < 0 || Math.max(Math.abs(gx - mem.seekerMeetGX), Math.abs(gz - mem.seekerMeetGZ)) > 1) {
+			mem.seekerMeetGX = gx;
+			mem.seekerMeetGZ = gz;
+		}
 	}
 
 	private getLassoPerimeterDir(
@@ -2749,7 +2989,7 @@ export class BotAIController {
 		return -1;
 	}
 
-	private isCellThreatenedByOtherVehicle(
+	public isCellThreatenedByOtherVehicle(
 		session: BotReadOnlySession,
 		selfPlayerId: number,
 		gx: number,
@@ -2769,7 +3009,7 @@ export class BotAIController {
 		return false;
 	}
 
-	private isSafeLassoJump(
+	public isSafeLassoJump(
 		session: BotReadOnlySession,
 		playerId: number,
 		ax: number,
@@ -2823,71 +3063,62 @@ export class BotAIController {
 		return true;
 	}
 
-	private tryWormLassoMove(
+	/** Continues or starts a loop of trail around one of the targets. */
+	private tryLassoMove(
 		session: BotReadOnlySession,
 		player: BotReadOnlyPlayer,
 		mem: BotMemory,
 		ax: number,
 		az: number,
-		worms: readonly GridWormState[]
+		targets: readonly LassoTarget[]
 	): DriveRequest | null {
 		const arena = session.arena;
 		const gs = player.gridState;
+		const loopLimit = this.getLoopLimit(gs);
 
-		// 1. Check whether our currently locked worm is still active and valid
-		let worm: GridWormState | null = null;
-		if (mem.lassoWormId >= 0) {
-			for (let i = 0; i < worms.length; i++) {
-				if (worms[i].id === mem.lassoWormId && worms[i].state === 'active') {
-					worm = worms[i];
-					break;
-				}
-			}
+		// 1. Check whether our currently locked target is still there
+		let target: LassoTarget | null = targets.find((t) => t.id === mem.lassoTargetId && t.stage === mem.lassoStage && !t.wait) ?? null;
+		if (!target) {
+			mem.lassoTargetId = -1;
+		} else if (this.isCrowdedByOther(session, player.playerId, mem, ax, az, target, Math.min(3, target.yieldCells))) {
+			mem.lassoTargetId = -1;
+			mem.lassoSteps = 0;
+			target = null;
 		}
 
-		// Expand locked box up to 4x4 (80-unit limit) if worm stepped 1 cell inside, else verify we're still on perimeter
-		if (worm) {
-			if (this.isWormCrowdedByOther(session, player.playerId, mem, ax, az, worm, 3)) {
-				mem.lassoWormId = -1;
-				mem.lassoSteps = 0;
-				worm = null;
-			}
-		}
-		if (worm) {
-			const wMinX = Math.min(worm.gx, worm.prevGX);
-			const wMaxX = Math.max(worm.gx, worm.prevGX);
-			const wMinZ = Math.min(worm.gz, worm.prevGZ);
-			const wMaxZ = Math.max(worm.gz, worm.prevGZ);
-			const nextRx0 = Math.min(mem.lassoRx0, wMinX - 1);
-			const nextRx1 = Math.max(mem.lassoRx1, wMaxX + 1);
-			const nextRz0 = Math.min(mem.lassoRz0, wMinZ - 1);
-			const nextRz1 = Math.max(mem.lassoRz1, wMaxZ + 1);
+		// Expand the locked box if the target stepped 1 cell inside (as far as our trail can still close it: up to
+		// 90 units with a Seeker, else only the tight 3x2 box of a 50-unit trail), else verify we're still on perimeter
+		if (target) {
+			const nextRx0 = Math.min(mem.lassoRx0, target.x0 - 1);
+			const nextRx1 = Math.max(mem.lassoRx1, target.x1 + 1);
+			const nextRz0 = Math.min(mem.lassoRz0, target.z0 - 1);
+			const nextRz1 = Math.max(mem.lassoRz1, target.z1 + 1);
 			const halfPerim = (nextRx1 - nextRx0) + (nextRz1 - nextRz0);
 			const onNextPerim =
 				this.getLassoPerimeterDir(ax, az, nextRx0, nextRx1, nextRz0, nextRz1, mem.lassoCW) !== -1;
-			if (halfPerim <= 8 && onNextPerim && mem.lassoSteps <= 18) {
+			if (halfPerim <= loopLimit && onNextPerim && mem.lassoSteps <= 20) {
 				mem.lassoRx0 = nextRx0;
 				mem.lassoRx1 = nextRx1;
 				mem.lassoRz0 = nextRz0;
 				mem.lassoRz1 = nextRz1;
 			} else {
-				mem.lassoWormId = -1;
+				mem.lassoTargetId = -1;
 				mem.lassoSteps = 0;
-				worm = null;
+				target = null;
 			}
 		}
 
-		// 2. If not locked yet, see if (ax, az) just stepped onto ANY uncrowded active worm's tight 3x2/2x3 lasso box
-		if (!worm) {
-			for (let i = 0; i < worms.length; i++) {
-				const cand = worms[i];
-				if (cand.state !== 'active') continue;
-				if (this.isWormCrowdedByOther(session, player.playerId, mem, ax, az, cand, 5)) continue;
-				const rx0 = Math.min(cand.gx, cand.prevGX) - 1;
-				const rx1 = Math.max(cand.gx, cand.prevGX) + 1;
-				const rz0 = Math.min(cand.gz, cand.prevGZ) - 1;
-				const rz1 = Math.max(cand.gz, cand.prevGZ) + 1;
-				if ((rx1 - rx0) + (rz1 - rz0) > 6) continue;
+		// 2. If not locked yet, see if (ax, az) just stepped onto ANY uncrowded target's tight lasso box
+		if (!target) {
+			for (let i = 0; i < targets.length; i++) {
+				const cand = targets[i];
+				if (cand.wait) continue;
+				if (this.isCrowdedByOther(session, player.playerId, mem, ax, az, cand, cand.yieldCells)) continue;
+				const rx0 = cand.x0 - 1;
+				const rx1 = cand.x1 + 1;
+				const rz0 = cand.z0 - 1;
+				const rz1 = cand.z1 + 1;
+				if ((rx1 - rx0) + (rz1 - rz0) > loopLimit) continue;
 				const dirCW = this.getLassoPerimeterDir(ax, az, rx0, rx1, rz0, rz1, 1);
 				const dirCCW = this.getLassoPerimeterDir(ax, az, rx0, rx1, rz0, rz1, -1);
 				if (dirCW === -1 && dirCCW === -1) continue;
@@ -2899,14 +3130,15 @@ export class BotAIController {
 					if (!arena.inBounds(nxt.gx, nxt.gz) || nxt.gx <= 0 || nxt.gx >= GRID_SIZE - 1) return false;
 					if (arena.evaluateCollision(nxt.gx, nxt.gz, false, 0, player.playerId) !== 'None') return false;
 					if (this.isCellThreatenedByOtherVehicle(session, player.playerId, nxt.gx, nxt.gz)) return false;
-					mem.lassoWormId = cand.id;
+					mem.lassoTargetId = cand.id;
+					mem.lassoStage = cand.stage;
 					mem.lassoCW = cw;
 					mem.lassoRx0 = rx0;
 					mem.lassoRx1 = rx1;
 					mem.lassoRz0 = rz0;
 					mem.lassoRz1 = rz1;
 					mem.lassoSteps = 0;
-					worm = cand;
+					target = cand;
 					return true;
 				};
 				if (dirCW === gs.cardinalDir && tryPick(1, dirCW)) break;
@@ -2916,7 +3148,7 @@ export class BotAIController {
 			}
 		}
 
-		if (!worm) return null;
+		if (!target) return null;
 
 		const wantDir = this.getLassoPerimeterDir(
 			ax,
@@ -2928,14 +3160,14 @@ export class BotAIController {
 			mem.lassoCW
 		);
 		if (wantDir === -1 || (wantDir ^ 2) === gs.cardinalDir) {
-			mem.lassoWormId = -1;
+			mem.lassoTargetId = -1;
 			mem.lassoSteps = 0;
 			return null;
 		}
 
 		const nxt = arena.stepGridCoord(ax, az, wantDir);
 		if (!arena.inBounds(nxt.gx, nxt.gz) || nxt.gx <= 0 || nxt.gx >= GRID_SIZE - 1) {
-			mem.lassoWormId = -1;
+			mem.lassoTargetId = -1;
 			mem.lassoSteps = 0;
 			return null;
 		}
@@ -2968,13 +3200,13 @@ export class BotAIController {
 
 		// Closing the loop! Jump cleanly over the ground trail sealing the perimeter around the worm
 		if (col === 'Trail' && this.isSafeLassoJump(session, player.playerId, ax, az, wantDir)) {
-			mem.lassoWormId = -1;
+			mem.lassoTargetId = -1;
 			mem.lassoSteps = 0;
 			return { turnDir, targetDir: null, jump: true };
 		}
 
 		// Blocked by obstacle/other trail with no safe jump -> release lock and let normal safe AI navigate
-		mem.lassoWormId = -1;
+		mem.lassoTargetId = -1;
 		mem.lassoSteps = 0;
 		return null;
 	}

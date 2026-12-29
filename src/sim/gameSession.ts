@@ -50,6 +50,7 @@ import {
 	type PlayerSnapshot,
 	type RestoreSpireState,
 	type GridWormState,
+	type SeekerState,
 	RESPAWN_COOLDOWN_TIME,
 	type ServerVehicleEvent,
 	type SessionSummaryPayload,
@@ -69,6 +70,8 @@ import {
 	writeStateTickHeader,
 	writeStateTickPlayer
 } from '../shared/protocol.js';
+import { type CreatureState, getCreatureSpireCount } from '../shared/creatureDefs.js';
+import { CreatureField, type CreatureRider } from './creatures.js';
 import { toPublicLeaderboard, type LeaderboardEntry } from './leaderboard.js';
 import {
 	type PersistedBotConfig,
@@ -121,7 +124,6 @@ import {
 	JUMP_LANDING_INTERVAL,
 	MAGNETIC_CHARGE_SPAWN_DELAYS,
 	MAX_TRAIL_LENGTH,
-	WORM_NEAR_TRAIL_RADIUS,
 	REACTOR_PHASE,
 	SESSION_SUMMARY_DURATION,
 	SPIRE_FINAL_HOLD_DURATION,
@@ -140,6 +142,7 @@ import {
 	getVehicleSpeedTier,
 	getWormsPerPlayerForRound,
 	gridToWorld,
+	isGridInReactorNoTrailZone,
 	isCinematicPhase,
 	isGridInWormInnerQuadrant,
 	isKeyTrackingPhase,
@@ -151,6 +154,7 @@ import {
 } from '../shared/gridDefs.js';
 import { BotAIController } from './botAI.js';
 import { PlayerHistoryBuffer } from './historyBuffer.js';
+import { SeekerField } from './seekers.js';
 import type { SessionRules } from './sessionRules.js';
 import type { SessionMetaUpdate, SessionPlayerSummary, SessionSummary } from './sessionTypes.js';
 
@@ -547,7 +551,7 @@ export class ServerPlayer {
 			pendingJump: this.gridState.pendingJump,
 			collisionReason: this.gridState.collisionReason,
 			speedpadBoosted: this.gridState.speedpadBoosted,
-			nearWorm: this.gridState.nearWorm,
+			trailTarget: this.gridState.getTrailTarget(),
 			trailLengthLimit: Number(this.gridState.trailLengthLimit.toFixed(2)),
 			trailSegments: this.getTrimmedTrailSegments(),
 			score: this.score
@@ -604,6 +608,20 @@ export class GameSession {
 	public minigameSpires: MinigameSpireState[] = createEmptyMinigameSpires();
 	public restoreSpires: RestoreSpireState[] = [];
 	public worms: GridWormState[] = [];
+	/** 1 for every cell creatures may use this round. Fixed at its start, so a Strider's feet do not count as buildings. */
+	private readonly openCells = new Uint8Array(GRID_SIZE * GRID_SIZE);
+	private readonly seekerField = new SeekerField((_round, gx, gz) => this.isOpenCreatureCell(gx, gz));
+	private readonly creatureField = new CreatureField({
+		isOpenCell: (_round, gx, gz) => this.isOpenCreatureCell(gx, gz),
+		hasTrail: (gx, gz) => this.arena.hasAnyTrail(gx, gz),
+		hasTrailBetween: (ax, az, bx, bz) => this.arena.hasTrailEdgeBetween(ax, az, bx, bz),
+		hasSpire: (gx, gz) =>
+			this.worms.some((w) => (w.state === 'transforming' || w.state === 'spire') && w.gx === gx && w.gz === gz),
+		isVehicleNear: (gx, gz, manhattan) => this.isCellNearActiveDrivingVehicle(gx, gz, manhattan),
+		scareSeeker: (playerId) => this.seekerField.scare(playerId)
+	});
+	private readonly creatureTallCells: number[] = [];
+	private readonly creatureRiders: CreatureRider[] = [];
 	private wormStepCooldowns: number[] = [];
 	private wormOutroElapsedSec = -1;
 	private wormRngState = 0x51a9c3d7;
@@ -1175,6 +1193,8 @@ export class GameSession {
 		minigameSpires: MinigameSpireState[];
 		restoreSpires: RestoreSpireState[];
 		worms: GridWormState[];
+		seekers: SeekerState[];
+		creatures: CreatureState[];
 	} {
 		return {
 			reactorPhase: this.reactorPhase,
@@ -1188,7 +1208,9 @@ export class GameSession {
 			minigameTimerSec: this.minigameTimerSec,
 			minigameSpires: this.getMinigameSpiresCopy(),
 			restoreSpires: this.getRestoreSpiresCopy(),
-			worms: this.getWormsCopy()
+			worms: this.getWormsCopy(),
+			seekers: this.seekerField.copy(),
+			creatures: this.creatureField.copy()
 		};
 	}
 
@@ -1843,6 +1865,33 @@ export class GameSession {
 		}
 	}
 
+	/** Powers down all squares, then powers up the target sectors of the rounds before `round` (debug commands). */
+	private powerUpSquaresBeforeRound(round: number): void {
+		for (let b = 0; b < BUILDING_FOOTPRINTS.length; b++) {
+			this.arena.clearBuildingFootprint(BUILDING_FOOTPRINTS[b]);
+		}
+		this.arena.rasterizeShortWalls(SHORT_WALL_CELLS, false);
+		this.arena.rasterizeCenterpieces(false);
+		this.arena.rasterizePowerCollectors(false);
+		this.resetWorms();
+		this.arena.clearObstacles();
+		this.arena.removeSecondTierWalls();
+		this.poweredSquaresMask = 0;
+		for (let r = 0; r < round; r++) {
+			const prevSpec = PERIMETER_MINIGAMES[r];
+			for (let k = 0; k < prevSpec.targetSquares.length; k++) {
+				const s = prevSpec.targetSquares[k];
+				this.poweredSquaresMask |= 1 << s;
+				this.arena.setSquareBuildingsActive(BUILDING_FOOTPRINTS, s, true);
+				this.arena.rasterizeShortWalls(SHORT_WALL_CELLS, true, s);
+			}
+			const prevInnerSq = getInnerSquareIndexForRound(r);
+			this.poweredSquaresMask |= 1 << prevInnerSq;
+			this.arena.setSquareBuildingsActive(BUILDING_FOOTPRINTS, prevInnerSq, true);
+			this.arena.rasterizePowerCollectors(true, prevSpec.collectorIndex);
+		}
+	}
+
 	private wormNextRand(): number {
 		let x = this.wormRngState | 0;
 		x ^= x << 13;
@@ -1855,11 +1904,23 @@ export class GameSession {
 	public resetWorms(): void {
 		const hadWorms = this.worms.length > 0;
 		this.worms.length = 0;
+		this.seekerField.reset();
+		this.creatureField.reset();
 		this.wormStepCooldowns.length = 0;
 		this.wormOutroElapsedSec = -1;
 		if (hadWorms || this.reactorPhase === REACTOR_PHASE.WORM_ROUND_ACTIVE) {
 			this.arena.clearObstacles();
+			this.clearCreatureTallCells();
 		}
+	}
+
+	private isOpenCreatureCell(gx: number, gz: number): boolean {
+		return this.arena.inBounds(gx, gz) && this.openCells[gz * GRID_SIZE + gx] === 1;
+	}
+
+	private clearCreatureTallCells(): void {
+		for (const idx of this.creatureTallCells) this.arena.matrix[idx] &= ~OBSTACLE_TALL_BIT;
+		this.creatureTallCells.length = 0;
 	}
 
 	public getWormsCopy(): GridWormState[] {
@@ -1919,6 +1980,17 @@ export class GameSession {
 			this.arena.setObstacleBit(w.gx, w.gz);
 			this.arena.setObstacleBit(w.prevGX, w.prevGZ);
 		}
+		this.clearCreatureTallCells();
+		this.creatureField.forEachSolidCell((gx, gz, tall) => {
+			if (!tall) {
+				this.arena.setObstacleBit(gx, gz);
+				return;
+			}
+			const idx = this.arena.getIndex(gx, gz);
+			this.arena.matrix[idx] |= OBSTACLE_TALL_BIT;
+			this.creatureTallCells.push(idx);
+		});
+		this.creatureField.hazardsDirty = false;
 	}
 
 	private broadcastWorms(reason: 'spawn' | 'step' | 'land' | 'lasso' | 'spire' | 'collect', eventIds?: number[]): void {
@@ -1993,11 +2065,19 @@ export class GameSession {
 			this.unparkPlayer(p, tickEvents);
 		}
 
-		// Spawn 2 worms/player in rounds 1-2 and 3 worms/player in rounds 3-4 (no additional worms if someone joins mid-round)
-		const wormsPerPlayer = getWormsPerPlayerForRound(clampedRound);
-		const targetCount = Math.min(MAX_WORMS_PER_ROUND, activePlayers.length * wormsPerPlayer);
-		this.wormRngState = (0x51a9c3d7 ^ (this.serverTick * 2654435761) ^ (clampedRound * 97531) ^ (targetCount * 31337)) | 0;
+		// Worms come in round 1, the creatures of creatureDefs.ts in rounds 2-4 (no more of either if someone joins mid-round)
+		const targetCount = Math.min(MAX_WORMS_PER_ROUND, activePlayers.length * getWormsPerPlayerForRound(clampedRound));
+		this.wormRngState =
+			(0x51a9c3d7 ^ (this.serverTick * 2654435761) ^ (clampedRound * 97531) ^ (activePlayers.length * 62674)) | 0;
 		if (this.wormRngState === 0) this.wormRngState = 0x51a9c3d7;
+		this.openCells.fill(0);
+		for (let gz = bounds.minGZ; gz <= bounds.maxGZ; gz++) {
+			for (let gx = bounds.minGX; gx <= bounds.maxGX; gx++) {
+				if (this.isValidWormCell(clampedRound, gx, gz) && !isGridInReactorNoTrailZone(gx, gz)) {
+					this.openCells[gz * GRID_SIZE + gx] = 1;
+				}
+			}
+		}
 
 		// Gather candidate landing cells by BFS from the outer corner of this inner quadrant through
 		// valid worm cells (>=3 intersections from speedpads & fixed structures). Since speedpads ring
@@ -2124,6 +2204,37 @@ export class GameSession {
 			});
 			this.wormStepCooldowns.push(0.75 + (i % 4) * 0.25);
 		}
+		const slots: number[] = [];
+		for (let i = getCreatureSpireCount(clampedRound, activePlayers.length); i > 0; i--) {
+			const id = this.worms.length;
+			slots.push(id);
+			this.worms.push({
+				id,
+				round: clampedRound,
+				state: 'held',
+				gx: -1,
+				gz: -1,
+				prevGX: -1,
+				prevGZ: -1,
+				fromGX: -1,
+				fromGZ: -1,
+				stepCount: 0,
+				fallDelaySec: 0,
+				fallElapsedSec: 0,
+				stepAnimElapsedSec: 0,
+				transformElapsedSec: 0,
+				collectedBy: 0
+			});
+			this.wormStepCooldowns.push(0);
+		}
+		this.creatureField.start(
+			clampedRound,
+			activePlayers.length,
+			this.wormRngState,
+			slots,
+			activePlayers.map((p) => [p.gridState.gx, p.gridState.gz])
+		);
+		this.seekerField.start(clampedRound, activePlayers.length, this.wormRngState);
 
 		const allSnapshots: PlayerSnapshot[] = [];
 		for (const p of this.players.values()) {
@@ -2341,44 +2452,107 @@ export class GameSession {
 		}
 	}
 
-	/** True when the vehicle is within WORM_NEAR_TRAIL_RADIUS world units of either ring of a live (active) worm. */
-	private isNearLiveWorm(gs: GridVehicleState): boolean {
-		if (this.reactorPhase !== REACTOR_PHASE.WORM_ROUND_ACTIVE || this.worms.length === 0) return false;
-		const vx = gs.getWorldX(this.arena);
-		const vz = gs.getWorldZ(this.arena);
-		const r2 = WORM_NEAR_TRAIL_RADIUS * WORM_NEAR_TRAIL_RADIUS;
-		for (let i = 0; i < this.worms.length; i++) {
-			const w = this.worms[i];
-			if (w.state !== 'active') continue;
-			let dx = vx - gridToWorld(w.gx);
-			let dz = vz - gridToWorld(w.gz);
-			if (dx * dx + dz * dz <= r2) return true;
-			dx = vx - gridToWorld(w.prevGX);
-			dz = vz - gridToWorld(w.prevGZ);
-			if (dx * dx + dz * dz <= r2) return true;
+	public get seekers(): readonly SeekerState[] {
+		return this.seekerField.seekers;
+	}
+
+	public get creatures(): readonly CreatureState[] {
+		return this.creatureField.states;
+	}
+
+	public get simTimeSec(): number {
+		return this.serverTick * TICK_DT;
+	}
+
+	public isCreatureLoopStillClosed(creatureId: number): boolean {
+		return this.creatureField.isLoopStillClosed(creatureId);
+	}
+
+	/** Lets the Seekers and creatures react to where everybody is after this tick's driving. */
+	private stepCreatures(dt: number): void {
+		const riders = this.creatureRiders;
+		riders.length = 0;
+		for (const p of this.players.values()) {
+			if (p.state === VEHICLE_STATE.SPECTATING) continue;
+			const gs = p.gridState;
+			const next = this.arena.stepGridCoord(gs.gx, gs.gz, gs.cardinalDir);
+			const tail = gs.activeTrail[0];
+			const worldX = gs.getWorldX(this.arena);
+			const worldZ = gs.getWorldZ(this.arena);
+			riders.push({
+				playerId: p.playerId,
+				state: p.state,
+				worldX,
+				worldZ,
+				worldY: gs.getWorldY(),
+				airborne: gs.airborne,
+				gx: gs.gx,
+				gz: gs.gz,
+				nextGX: next.gx,
+				nextGZ: next.gz,
+				tailX: tail ? this.arena.gridToWorldX(tail.fromGX) : worldX,
+				tailZ: tail ? this.arena.gridToWorldZ(tail.fromGZ) : worldZ,
+				trailLength: tail ? gs.odometer - tail.startDist : 0,
+				hasSeeker: this.seekerField.getFollowing(p.playerId) !== null
+			});
 		}
-		return false;
+
+		// Creatures first: a Hunter may chase off a Seeker, which the Seekers then report themselves
+		this.creatureField.step(dt, riders);
+		for (const spire of this.creatureField.takeFreedSpires()) {
+			const w = this.worms[spire.slot];
+			if (!w || w.state !== 'held') continue;
+			w.state = 'transforming';
+			w.gx = w.prevGX = w.fromGX = spire.gx;
+			w.gz = w.prevGZ = w.fromGZ = spire.gz;
+			w.transformElapsedSec = 0;
+			this.broadcastWorms('lasso', [w.id]);
+		}
+		if (this.creatureField.hazardsDirty) this.refreshWormArenaHazards();
+		const update = this.creatureField.takeUpdate();
+		if (update) this.broadcast({ type: 'creature_update', ...update });
+
+		const events = this.seekerField.step(dt, riders);
+		if (events.length > 0) {
+			this.broadcast({ type: 'seeker_update', seekers: this.seekerField.copy(), events });
+		}
 	}
 
 	/**
-	 * Edge-exact 2x dual-grid flood-fill check: strictly vehicle trails (ground, air, ramps & edges)
-	 * form walls; speedpads, forcefield, and collectors are passable to the flood-fill.
-	 * Any live landed worm whose occupied cells & body edge are completely unreachable from outside
-	 * is lassoed and transforms simultaneously into a white spire (0 bonus points on lasso).
+	 * Lassoes every live landed worm whose occupied cells & body edge lie inside a closed trail loop:
+	 * it transforms into a white spire (0 bonus points on lasso). Looped creatures react as well.
 	 */
 	public checkWormLassoEnclosures(): number[] {
 		if (this.reactorPhase !== REACTOR_PHASE.WORM_ROUND_ACTIVE || this.worms.length === 0) return [];
-		let hasActiveWorm = false;
-		for (let i = 0; i < this.worms.length; i++) {
-			if (this.worms[i].state === 'active') {
-				hasActiveWorm = true;
-				break;
-			}
-		}
-		if (!hasActiveWorm) return [];
+		const hasLoopTargets = this.creatureField.hasLoopTargets();
+		if (!hasLoopTargets && !this.worms.some((w) => w.state === 'active')) return [];
+		const isLooped = this.findLoopedCells();
+		if (!isLooped) return [];
+		if (hasLoopTargets) this.creatureField.checkLoops(isLooped);
 
+		const lassoedIds: number[] = [];
+		for (let i = 0; i < this.worms.length; i++) {
+			const w = this.worms[i];
+			if (w.state !== 'active' || !isLooped(w.gx, w.gz) || !isLooped(w.prevGX, w.prevGZ)) continue;
+			w.state = 'transforming';
+			w.transformElapsedSec = 0;
+			lassoedIds.push(w.id);
+		}
+		if (lassoedIds.length > 0) {
+			this.refreshWormArenaHazards();
+			this.broadcastWorms('lasso', lassoedIds);
+		}
+		return lassoedIds;
+	}
+
+	/**
+	 * Edge-exact 2x dual-grid flood-fill: strictly vehicle trails (ground, air, ramps & edges)
+	 * form walls; speedpads, forcefield, and collectors are passable to the flood-fill.
+	 * Returns a test for grid cells that cannot be reached from outside the quadrant.
+	 */
+	private findLoopedCells(): ((gx: number, gz: number) => boolean) | null {
 		const bounds = WORM_INNER_QUADRANT_BOUNDS[this.minigameRound];
-		if (!bounds) return [];
+		if (!bounds) return null;
 
 		const margin = 6;
 		const minX = Math.max(0, bounds.minGX - margin);
@@ -2445,46 +2619,21 @@ export class GameSession {
 			if (cy + 1 < H2) enqueue(cur + W2);
 		}
 
-		const lassoedIds: number[] = [];
-		for (let i = 0; i < this.worms.length; i++) {
-			const w = this.worms[i];
-			if (w.state !== 'active') continue;
-			const hx2 = (w.gx - minX) * 2;
-			const hz2 = (w.gz - minZ) * 2;
-			const tx2 = (w.prevGX - minX) * 2;
-			const tz2 = (w.prevGZ - minZ) * 2;
-			if (
-				hx2 <= 0 || hx2 >= W2 - 1 || hz2 <= 0 || hz2 >= H2 - 1 ||
-				tx2 <= 0 || tx2 >= W2 - 1 || tz2 <= 0 || tz2 >= H2 - 1
-			) {
-				continue;
-			}
-			// Check the 4 open (odd, odd) grid-square interiors surrounding BOTH ends of the worm.
-			// Trails only ever live on (even, even) intersections and (odd, even)/(even, odd) edges,
-			// so (odd, odd) square interiors are never blocked by an overhead jump trail — they are
-			// unvisited if and only if a completely closed trail loop surrounds the entire worm.
-			const headEnclosed =
-				visited[(hz2 - 1) * W2 + (hx2 - 1)] === 0 &&
-				visited[(hz2 - 1) * W2 + (hx2 + 1)] === 0 &&
-				visited[(hz2 + 1) * W2 + (hx2 - 1)] === 0 &&
-				visited[(hz2 + 1) * W2 + (hx2 + 1)] === 0;
-			const tailEnclosed =
-				visited[(tz2 - 1) * W2 + (tx2 - 1)] === 0 &&
-				visited[(tz2 - 1) * W2 + (tx2 + 1)] === 0 &&
-				visited[(tz2 + 1) * W2 + (tx2 - 1)] === 0 &&
-				visited[(tz2 + 1) * W2 + (tx2 + 1)] === 0;
-			if (headEnclosed && tailEnclosed) {
-				w.state = 'transforming';
-				w.transformElapsedSec = 0;
-				lassoedIds.push(w.id);
-			}
-		}
-
-		if (lassoedIds.length > 0) {
-			this.refreshWormArenaHazards();
-			this.broadcastWorms('lasso', lassoedIds);
-		}
-		return lassoedIds;
+		// A cell is looped when the 4 open (odd, odd) grid-square interiors around it were not reached.
+		// Trails only ever live on (even, even) intersections and (odd, even)/(even, odd) edges,
+		// so (odd, odd) square interiors are never blocked by an overhead jump trail — they are
+		// unvisited if and only if a completely closed trail loop surrounds them.
+		return (gx, gz) => {
+			const x2 = (gx - minX) * 2;
+			const z2 = (gz - minZ) * 2;
+			if (x2 <= 0 || x2 >= W2 - 1 || z2 <= 0 || z2 >= H2 - 1) return false;
+			return (
+				visited[(z2 - 1) * W2 + (x2 - 1)] === 0 &&
+				visited[(z2 - 1) * W2 + (x2 + 1)] === 0 &&
+				visited[(z2 + 1) * W2 + (x2 - 1)] === 0 &&
+				visited[(z2 + 1) * W2 + (x2 + 1)] === 0
+			);
+		};
 	}
 
 	private tryCollectWormSpire(player: ServerPlayer, gx: number, gz: number, currentSpeed: number): boolean {
@@ -2520,7 +2669,9 @@ export class GameSession {
 				this.arena.rasterizePowerCollectors(true, spec.collectorIndex);
 			}
 			this.arena.clearAllTrails();
+			this.creatureField.reset();
 			this.arena.clearObstacles();
+			this.clearCreatureTallCells();
 			this.tickHistoryIndices.clear();
 			for (const p of this.players.values()) {
 				this.parkFinishedPlayer(p, { clearArenaTrails: false, markFinished: false, keepPoseAnchor: true });
@@ -4731,28 +4882,7 @@ export class GameSession {
 			if (!this.requireSessionCommand(player, 'minigame')) return;
 			const roundArg = args ? parseInt(args.trim(), 10) : 0;
 			const round = !isNaN(roundArg) && roundArg >= 0 && roundArg < MINIGAME_ROUND_COUNT ? roundArg : 0;
-			// Power down all squares, then power up all target sectors from prior rounds 0..(round-1)
-			for (let b = 0; b < BUILDING_FOOTPRINTS.length; b++) {
-				this.arena.clearBuildingFootprint(BUILDING_FOOTPRINTS[b]);
-			}
-			this.arena.rasterizeShortWalls(SHORT_WALL_CELLS, false);
-			this.arena.rasterizePowerCollectors(false);
-			this.arena.clearObstacles();
-			this.arena.removeSecondTierWalls();
-			this.poweredSquaresMask = 0;
-			for (let r = 0; r < round; r++) {
-				const prevSpec = PERIMETER_MINIGAMES[r];
-				for (let k = 0; k < prevSpec.targetSquares.length; k++) {
-					const s = prevSpec.targetSquares[k];
-					this.poweredSquaresMask |= 1 << s;
-					this.arena.setSquareBuildingsActive(BUILDING_FOOTPRINTS, s, true);
-					this.arena.rasterizeShortWalls(SHORT_WALL_CELLS, true, s);
-				}
-				const prevInnerSq = getInnerSquareIndexForRound(r);
-				this.poweredSquaresMask |= 1 << prevInnerSq;
-				this.arena.setSquareBuildingsActive(BUILDING_FOOTPRINTS, prevInnerSq, true);
-				this.arena.rasterizePowerCollectors(true, prevSpec.collectorIndex);
-			}
+			this.powerUpSquaresBeforeRound(round);
 			// Current round's Worm Hunt already restored its 3 outer squares before its perimeter spire race
 			const curSpec = PERIMETER_MINIGAMES[round];
 			if (curSpec) {
@@ -4765,8 +4895,15 @@ export class GameSession {
 				this.arena.rasterizePowerCollectors(true, curSpec.collectorIndex);
 			}
 			this.startMinigameRound(round, true);
+		} else if (cmd === 'creatures') {
+			if (!this.requireSessionCommand(player, 'creatures')) return;
+			const roundArg = args ? parseInt(args.trim(), 10) : 1;
+			const round = roundArg >= 1 && roundArg <= MINIGAME_ROUND_COUNT ? roundArg - 1 : 0;
+			this.powerUpSquaresBeforeRound(round);
+			this.startWormRound(round);
 		} else if (cmd === 'powerdown') {
 			if (!this.requireSessionCommand(player, 'powerdown')) return;
+			this.resetWorms();
 			this.reactorPhase = REACTOR_PHASE.POWER_DOWN;
 			this.resetSwitchKeys();
 			this.cinematicElapsedSec = 0;
@@ -4837,7 +4974,7 @@ export class GameSession {
 				name: 'SYSTEM',
 				color: 0xffffff,
 				text: this.rules.commandsEnabled
-					? 'Available commands:\n/time <0 to 4.0>\n/reset\n/leaderboard-reset\n/powerdown\n/minigame [0-3]\n/center-spires\n/ping'
+					? 'Available commands:\n/time <0 to 4.0>\n/reset\n/leaderboard-reset\n/powerdown\n/creatures [1-4]\n/minigame [0-3]\n/center-spires\n/ping'
 					: 'Available commands:\n/ping'
 			});
 		} else {
@@ -4948,7 +5085,7 @@ export class GameSession {
 				gs.odometer,
 				p.finishedMinigame,
 				p.state === VEHICLE_STATE.DRIVING && (gs.slowdown || gs.autoBraking),
-				gs.nearWorm
+				gs.getTrailTarget()
 			);
 		}
 
@@ -5042,6 +5179,9 @@ export class GameSession {
 		if (ev.jumped) {
 			player.jumpedTrailsThisLeap.clear();
 		} else if (player.gridState.airborne && !ev.landed) {
+			if (this.reactorPhase === REACTOR_PHASE.WORM_ROUND_ACTIVE) {
+				this.creatureField.onJumpedOver(player.playerId, ev.gx, ev.gz, this.arena.getGroundVehicleId(ev.gx, ev.gz) !== 0);
+			}
 			if (!isCpuJump) {
 				const groundVid = this.arena.getGroundVehicleId(ev.gx, ev.gz);
 				if (groundVid !== 0) {
@@ -5063,7 +5203,11 @@ export class GameSession {
 						this.awardPoints(
 							player,
 							scalePoints(10),
-							isWormPhase(this.reactorPhase) ? 'WORM JUMP' : 'OBSTACLE CLEARED'
+							!isWormPhase(this.reactorPhase)
+								? 'OBSTACLE CLEARED'
+								: this.minigameRound === 0
+									? 'WORM JUMP'
+									: 'CREATURE JUMP'
 						);
 					}
 				}
@@ -5232,6 +5376,7 @@ export class GameSession {
 					this.arena.clearBuildingFootprint(BUILDING_FOOTPRINTS[b]);
 				}
 				this.arena.rasterizeShortWalls(SHORT_WALL_CELLS, false);
+				this.arena.rasterizeCenterpieces(false);
 				this.arena.rasterizePowerCollectors(false);
 			}
 			if (this.collapseElapsedSec >= POWER_DOWN_TOTAL_DURATION) {
@@ -5420,7 +5565,8 @@ export class GameSession {
 							: lastWormSpireGX >= 0
 								? (gx: number, gz: number) => gx === lastWormSpireGX && gz === lastWormSpireGZ
 								: undefined;
-					player.gridState.nearWorm = this.isNearLiveWorm(player.gridState);
+					player.gridState.seekerBoost = this.seekerField.getFollowing(player.playerId) !== null;
+					Object.assign(player.gridState, this.creatureField.getBurden(player.playerId));
 					const events = player.gridState.step(this.arena, dt, claimedSegments, shouldStopAtArrival);
 					if (historyIdx !== undefined && claimedSegments && claimedSegments.length > 0) {
 						player.history.setClaims(historyIdx, claimedSegments);
@@ -5550,9 +5696,11 @@ export class GameSession {
 			}
 		}
 
-		// Phase 3: Check worm lasso enclosures immediately after all vehicle trails updated this tick
-		if (this.reactorPhase === REACTOR_PHASE.WORM_ROUND_ACTIVE) {
+		// Phase 3: Check worm lasso enclosures immediately after all vehicle trails updated this tick,
+		// then let the Seekers and creatures react to this tick's jumps and crashes
+		if (this.reactorPhase === REACTOR_PHASE.WORM_ROUND_ACTIVE && this.wormOutroElapsedSec < 0) {
 			this.checkWormLassoEnclosures();
+			this.stepCreatures(dt);
 		}
 	}
 	public checkInactivityTimeouts(now: number = Date.now()): void {

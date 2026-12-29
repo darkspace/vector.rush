@@ -39,7 +39,6 @@ import {
 	MAX_TRAIL_LENGTH,
 	SPEEDPAD_TRAIL_LENGTH,
 	FLOOR_TRAIL_LENGTH,
-	getTargetTrailLength,
 	TRAIL_LENGTH_TRANSITION_RATE,
 	REACTOR_FORCEFIELD_HALF_SIZE,
 	SPEEDPAD_BOOST_MULTIPLIER,
@@ -96,8 +95,7 @@ interface TickSample {
 	dist: number;
 	state: VEHICLE_STATE;
 	matFrac: number;
-	boosted: boolean;
-	nearWorm: boolean;
+	trailTarget: number;
 }
 
 const INITIAL_TRAIL_SEGMENTS = 256;
@@ -155,7 +153,7 @@ export class Vehicle {
 	private sampleDists = new Float64Array(MAX_TICK_SAMPLES);
 	private sampleStates = new Uint8Array(MAX_TICK_SAMPLES);
 	private sampleMatFracs = new Float32Array(MAX_TICK_SAMPLES);
-	private sampleBoosted = new Uint8Array(MAX_TICK_SAMPLES);
+	private sampleTrailTargets = new Float32Array(MAX_TICK_SAMPLES);
 	private sampleHead = 0;
 	private sampleCount = 0;
 	private interpSample: TickSample = {
@@ -163,8 +161,7 @@ export class Vehicle {
 		dist: 0,
 		state: VEHICLE_STATE.MATERIALIZING,
 		matFrac: 0,
-		boosted: false,
-		nearWorm: false
+		trailTarget: FLOOR_TRAIL_LENGTH
 	};
 	private displayDist = 0.0;
 	private airBorn = false;
@@ -1230,6 +1227,35 @@ export class Vehicle {
 		return leg.startZ + dirDeltaZ(leg.dir) * (dist - leg.startDist);
 	}
 
+	/** Rendered distance along the path (the vehicle's own position). */
+	public getPathDist(): number {
+		return this.displayDist;
+	}
+
+	/** Ground point and direction of travel at `dist` along the path (up to 200 units back). */
+	public samplePath(dist: number, out: { x: number; z: number; dirX: number; dirZ: number }): void {
+		const leg = this.legAt(dist, true);
+		out.x = this.positionXAt(leg, dist);
+		out.z = this.positionZAt(leg, dist);
+		out.dirX = dirDeltaX(leg.dir);
+		out.dirZ = dirDeltaZ(leg.dir);
+	}
+
+	/** Like `samplePath`, at the end of the visible light trail. */
+	public sampleTrailTail(out: { x: number; z: number; dirX: number; dirZ: number }): void {
+		this.samplePath(Math.min(this.displayDist, this.trailTailDist), out);
+	}
+
+	/** Launch distance of the first jump landing past `minLandDist` and launched by `maxLaunchDist` or already begun, or -1. */
+	public findJumpLaunch(minLandDist: number, maxLaunchDist: number): number {
+		const latest = Math.min(maxLaunchDist, this.displayDist);
+		for (let i = 0; i < this.jumps.length; i++) {
+			const j = this.jumps[i];
+			if (j.landDist > minLandDist && j.launchDist <= latest) return j.launchDist;
+		}
+		return -1;
+	}
+
 	private activeJumpAt(dist: number): TrackJump | null {
 		for (let i = 0; i < this.jumps.length; i++) {
 			const j = this.jumps[i];
@@ -1334,13 +1360,13 @@ export class Vehicle {
 		this.sampleDists[0] = dist;
 		this.sampleStates[0] = snap.state;
 		this.sampleMatFracs[0] = (snap.state === VEHICLE_STATE.DRIVING || snap.state === VEHICLE_STATE.REWINDING) ? 1.0 : (snap.materializeFraction || 0.0);
-		this.sampleBoosted[0] = (snap.speedpadBoosted ? 1 : 0) | (snap.nearWorm ? 2 : 0);
+		this.sampleTrailTargets[0] = typeof snap.trailTarget === 'number' ? snap.trailTarget : FLOOR_TRAIL_LENGTH;
 		this.speedpadBoosted = Boolean(snap.speedpadBoosted);
 		this.trailLengthLimit = MAX_TRAIL_LENGTH;
 		const snapTrailLimit =
 			typeof snap.trailLengthLimit === 'number'
 				? Math.max(SPEEDPAD_TRAIL_LENGTH, Math.min(MAX_TRAIL_LENGTH, snap.trailLengthLimit))
-				: getTargetTrailLength(Boolean(snap.speedpadBoosted), Boolean(snap.nearWorm));
+				: this.sampleTrailTargets[0];
 
 		if (snap.state === VEHICLE_STATE.MATERIALIZING) {
 			this.materializeFraction = snap.materializeFraction || 0.0;
@@ -1462,7 +1488,7 @@ export class Vehicle {
 		cardinalDir: CARDINAL_DIR,
 		speedpadBoosted: boolean,
 		braking = false,
-		nearWorm = false
+		trailTarget = FLOOR_TRAIL_LENGTH
 	): void {
 		const tickU32 = serverTick >>> 0;
 		const lastIdx = this.sampleCount > 0 ? (this.sampleHead + this.sampleCount - 1) % MAX_TICK_SAMPLES : -1;
@@ -1518,7 +1544,7 @@ export class Vehicle {
 		this.sampleDists[writeIdx] = dist;
 		this.sampleStates[writeIdx] = state;
 		this.sampleMatFracs[writeIdx] = matFrac;
-		this.sampleBoosted[writeIdx] = (speedpadBoosted ? 1 : 0) | (nearWorm ? 2 : 0);
+		this.sampleTrailTargets[writeIdx] = trailTarget;
 	}
 
 	/** Records the per-player state of a 30 Hz `state_tick`. */
@@ -1534,7 +1560,7 @@ export class Vehicle {
 			ps.cardinalDir as CARDINAL_DIR,
 			typeof ps.speedpadBoosted === 'boolean' ? ps.speedpadBoosted : this.speedpadBoosted,
 			typeof ps.braking === 'boolean' ? ps.braking : this.braking,
-			Boolean(ps.nearWorm)
+			typeof ps.trailTarget === 'number' ? ps.trailTarget : FLOOR_TRAIL_LENGTH
 		);
 	}
 
@@ -1575,8 +1601,7 @@ export class Vehicle {
 			out.dist = this.sampleDists[firstIdx];
 			out.state = this.sampleStates[firstIdx] as VEHICLE_STATE;
 			out.matFrac = this.sampleMatFracs[firstIdx];
-			out.boosted = (this.sampleBoosted[firstIdx] & 1) !== 0;
-			out.nearWorm = (this.sampleBoosted[firstIdx] & 2) !== 0;
+			out.trailTarget = this.sampleTrailTargets[firstIdx];
 			return out;
 		}
 		const lastIdx = (this.sampleHead + n - 1) % MAX_TICK_SAMPLES;
@@ -1585,8 +1610,7 @@ export class Vehicle {
 			out.dist = this.sampleDists[lastIdx];
 			out.state = this.sampleStates[lastIdx] as VEHICLE_STATE;
 			out.matFrac = this.sampleMatFracs[lastIdx];
-			out.boosted = (this.sampleBoosted[lastIdx] & 1) !== 0;
-			out.nearWorm = (this.sampleBoosted[lastIdx] & 2) !== 0;
+			out.trailTarget = this.sampleTrailTargets[lastIdx];
 			return out;
 		}
 		for (let i = n - 1; i > 0; i--) {
@@ -1610,8 +1634,7 @@ export class Vehicle {
 						? VEHICLE_STATE.REWINDING
 						: s0State;
 				out.matFrac = Math.min(1.0, Math.max(s0Frac, s0Frac + (s1Frac - s0Frac) * t));
-				out.boosted = (this.sampleBoosted[i0] & 1) !== 0;
-				out.nearWorm = (this.sampleBoosted[i0] & 2) !== 0;
+				out.trailTarget = this.sampleTrailTargets[i0];
 				return out;
 			}
 		}
@@ -1619,8 +1642,7 @@ export class Vehicle {
 		out.dist = this.sampleDists[firstIdx];
 		out.state = this.sampleStates[firstIdx] as VEHICLE_STATE;
 		out.matFrac = this.sampleMatFracs[firstIdx];
-		out.boosted = (this.sampleBoosted[firstIdx] & 1) !== 0;
-		out.nearWorm = (this.sampleBoosted[firstIdx] & 2) !== 0;
+		out.trailTarget = this.sampleTrailTargets[firstIdx];
 		return out;
 	}
 
@@ -1654,7 +1676,7 @@ export class Vehicle {
 				if (s.state === VEHICLE_STATE.DRIVING) {
 					const fwdDelta = s.dist - this.displayDist;
 					if (fwdDelta > 0.0) {
-						this.slewTrailLimit(fwdDelta, getTargetTrailLength(s.boosted, s.nearWorm));
+						this.slewTrailLimit(fwdDelta, s.trailTarget);
 					}
 				}
 				this.driveTo(s.dist);
@@ -2216,7 +2238,7 @@ export class Vehicle {
 
 	/**
 	 * Smoothly retracts the trailing tail of the light wall so rendered trail length tracks the
-	 * dynamic `trailLengthLimit` (25 on speedpad, 50 on regular floor, 100 near a worm), compacting
+	 * dynamic `trailLengthLimit` (25 on speedpad, 50 on regular floor, 100 while a Seeker follows), compacting
 	 * dropped segments and keeping history bounded.
 	 */
 	private slewTrailLimit(deltaDist: number, target: number): void {

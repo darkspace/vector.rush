@@ -23,6 +23,7 @@ import {
 	MINIGAME_ROUND_COUNT,
 	MINIGAME_SPIRE_RISE_DURATION,
 	MINIGAME_VEHICLE_FADE_DURATION,
+	CENTERPIECE_RADIUS_GRID,
 	OUTER_SQUARE_COUNT,
 	OUTER_SQUARE_LAYOUTS,
 	PERIMETER_MINIGAMES,
@@ -42,6 +43,7 @@ import {
 	TOTAL_GRID_SQUARES,
 	WORMS_PER_PLAYER_BY_ROUND,
 	MAX_WORMS_PER_ROUND,
+	MAX_ROUND_SPIRES,
 	WORM_DROP_WINDOW_SEC,
 	WORM_FALL_DURATION_SEC,
 	WORM_STEP_INTERVAL_SEC,
@@ -51,6 +53,9 @@ import {
 	WORM_SPIRE_POINTS,
 	WORM_HAZARD_CLEARANCE_GRID,
 	WORM_INNER_QUADRANT_BOUNDS,
+	MAX_SEEKERS,
+	SEEKER_BEFRIEND_RADIUS,
+	SEEKER_ROAM_SPEED,
 	type CustomSpeedpadSegment,
 	type GridSquareRegion,
 	type InnerPowerCollectorSpec,
@@ -92,6 +97,7 @@ export {
 	MINIGAME_ROUND_COUNT,
 	MINIGAME_SPIRE_RISE_DURATION,
 	MINIGAME_VEHICLE_FADE_DURATION,
+	CENTERPIECE_RADIUS_GRID,
 	OUTER_SQUARE_COUNT,
 	OUTER_SQUARE_LAYOUTS,
 	PERIMETER_MINIGAMES,
@@ -111,6 +117,7 @@ export {
 	TOTAL_GRID_SQUARES,
 	WORMS_PER_PLAYER_BY_ROUND,
 	MAX_WORMS_PER_ROUND,
+	MAX_ROUND_SPIRES,
 	WORM_DROP_WINDOW_SEC,
 	WORM_FALL_DURATION_SEC,
 	WORM_STEP_INTERVAL_SEC,
@@ -120,6 +127,9 @@ export {
 	WORM_SPIRE_POINTS,
 	WORM_HAZARD_CLEARANCE_GRID,
 	WORM_INNER_QUADRANT_BOUNDS,
+	MAX_SEEKERS,
+	SEEKER_BEFRIEND_RADIUS,
+	SEEKER_ROAM_SPEED,
 	type CustomSpeedpadSegment,
 	type GridSquareRegion,
 	type InnerPowerCollectorSpec,
@@ -146,9 +156,9 @@ export const GRID_SPACING = 5;
 export const GRID_HALF_EXTENT = 100; // 100 intervals * 5 units = 500.0 world halfSize
 export const GRID_SIZE = GRID_HALF_EXTENT * 2 + 1; // 201 x 201 intersections
 
-/** Absolute maximum light-trail length in grid intersections (20 intersections = 100 world units); used when near a worm. */
+/** Absolute maximum light-trail length in grid intersections (20 intersections = 100 world units); used while a Seeker follows. */
 export const MAX_TRAIL_INTERSECTIONS = 20;
-/** Absolute maximum light-trail length in world units (100.0); applies while within WORM_NEAR_TRAIL_RADIUS of a live worm. */
+/** Absolute maximum light-trail length in world units (100.0); applies while a Seeker follows the vehicle. */
 export const MAX_TRAIL_LENGTH = MAX_TRAIL_INTERSECTIONS * GRID_SPACING;
 /** Regular-floor trail length in grid intersections (10 intersections = 50 world units). */
 export const FLOOR_TRAIL_INTERSECTIONS = 10;
@@ -158,14 +168,12 @@ export const FLOOR_TRAIL_LENGTH = FLOOR_TRAIL_INTERSECTIONS * GRID_SPACING;
 export const SPEEDPAD_TRAIL_INTERSECTIONS = 5;
 /** Trail length while on a speedpad in world units (25.0). */
 export const SPEEDPAD_TRAIL_LENGTH = SPEEDPAD_TRAIL_INTERSECTIONS * GRID_SPACING;
-/** Distance (world units) from a live worm within which the trail limit is raised to MAX_TRAIL_LENGTH. */
-export const WORM_NEAR_TRAIL_RADIUS = 20.0;
 /** Rate (trail-limit units per world unit driven) at which dynamic trail limit smoothly transitions between limits. */
 export const TRAIL_LENGTH_TRANSITION_RATE = 1.0;
 
-/** Target trail-length limit for the vehicle's current context (near worm > speedpad > regular floor). */
-export function getTargetTrailLength(speedpadBoosted: boolean, nearWorm: boolean): number {
-	return nearWorm ? MAX_TRAIL_LENGTH : speedpadBoosted ? SPEEDPAD_TRAIL_LENGTH : FLOOR_TRAIL_LENGTH;
+/** Target trail-length limit for the vehicle's current context (followed by a Seeker > speedpad > regular floor). */
+export function getTargetTrailLength(speedpadBoosted: boolean, seekerBoost: boolean): number {
+	return seekerBoost ? MAX_TRAIL_LENGTH : speedpadBoosted ? SPEEDPAD_TRAIL_LENGTH : FLOOR_TRAIL_LENGTH;
 }
 
 /**

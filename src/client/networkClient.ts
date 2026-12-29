@@ -206,6 +206,8 @@ export interface NetworkCallbacks {
 	onPlayerRewound?: (msg: any) => void;
 	onMinigameRoundStart?: (msg: any) => void;
 	onWormUpdate?: (msg: any) => void;
+	onSeekerUpdate?: (msg: any) => void;
+	onCreatureUpdate?: (msg: any) => void;
 	onSessionSummary?: (msg: any) => void;
 	onSessionSummaryReady?: (msg: any) => void;
 	onSessionReset?: (msg: any) => void;
@@ -642,6 +644,18 @@ export class MultiplayerClient {
 				if (!this.currentMatchId) break;
 				if (this.callbacks.onWormUpdate) {
 					this.callbacks.onWormUpdate(msg);
+				}
+				break;
+			case 'seeker_update':
+				if (!this.currentMatchId) break;
+				if (this.callbacks.onSeekerUpdate) {
+					this.callbacks.onSeekerUpdate(msg);
+				}
+				break;
+			case 'creature_update':
+				if (!this.currentMatchId) break;
+				if (this.callbacks.onCreatureUpdate) {
+					this.callbacks.onCreatureUpdate(msg);
 				}
 				break;
 			case 'session_summary':

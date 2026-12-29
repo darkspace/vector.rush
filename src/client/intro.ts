@@ -595,7 +595,7 @@ export class Intro {
 		}
 
 		this.mixerVehicle?.update(dt);
-		this.neonCity.update(dt);
+		this.neonCity.update(dt, this.camera);
 		this.introSpireLeft?.update(dt);
 		this.introSpireRight?.update(dt);
 
@@ -670,7 +670,7 @@ export class Intro {
 		this.droneStabilizeTime += Math.max(0.0, dt);
 
 		// Keep environmental city effects (circuit ring floor ripple, power tower, speedpads, pickup spires) alive
-		this.neonCity.update(dt);
+		this.neonCity.update(dt, this.camera);
 		this.introSpireLeft?.update(dt);
 		this.introSpireRight?.update(dt);
 

@@ -19,15 +19,29 @@ No install and no account. You play against up to three CPUs.
 1. **Collect the magnetrons.** There are 100 on the city's speedpads. Jump into them to score; the faster you are going, the more each is worth, and quick pickups in a row build a streak of up to 5×.
 2. **Shut down the reactor.** Once the last magnetron is gone, everyone has to grab the key in their own color. Then the city powers down and the buildings drop away.
 3. **Survive four rounds.** Each one has two parts:
-   - **Worm hunt:** circle the worms with a closed light trail to turn them into white spires, then collect the spires.
+   - **Creature hunt:** beat the creatures of the round to turn them into white spires, then collect the spires. Jump close to a Seeker, a playful half-animal, half-machine flyer, and it follows you: your trail can then grow twice as long, until you crash. [Every round brings different creatures](#creatures).
    - **Perimeter race:** claim your three spires before the others to bring part of the city back.
 4. **Restore the reactor.** Collect your spires and your key to bring back the rest of the city, and see the final scores.
 
 Hit a building, a wall or a light trail and you crash. Hold <kbd>↓</kbd> to rewind to before it happened, or respawn and keep going.
 
-| Worm hunt | The city coming back |
+| Creature hunt | The city coming back |
 | :---: | :---: |
 | ![Worms on a dark grid, with white spires where some were caught](docs/screenshots/worm-hunt.jpg) | ![Buildings rising from the grid around the reactor](docs/screenshots/city-rebuild.jpg) |
+
+### Creatures
+
+| Round | Creature | How to beat it |
+| :---: | --- | --- |
+| 1 | Worms | Close a loop of trail around one. |
+| 2 | Centipede | Jump over it to cut it in two. Loop a half to freeze it, then loop it again before it thaws. |
+| 2 | Light Moths | They eat the end of your trail. Lead them past the power collector. |
+| 3 | Hunters | They scare off your Seeker, then clamp on and slow you down. Jump over any light trail to shake one off. |
+| 3 | Jellyfish | Jump through one while it dips low. |
+| 4 | Strider | A giant walker. Loop all four feet to lock its legs. |
+| 4 | Shield Crabs | The shield always faces you. Get around behind it and drive into its back. |
+
+The CPUs hunt too, but whatever you get close to is yours: they back off until you have beaten it or moved on.
 
 ## Controls
 
@@ -107,6 +121,7 @@ node dist/server/headlessBotTest.js
 node dist/server/headlessPerimeterTest.js
 node dist/server/headlessGuardianModeTest.js
 node dist/server/headlessWorkerPoolTest.js
+node dist/server/headlessCreatureTest.js
 ```
 
 Every push to `main` publishes the standalone build to GitHub Pages.
