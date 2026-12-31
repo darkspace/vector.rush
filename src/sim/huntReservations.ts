@@ -111,7 +111,10 @@ export class HuntReservations {
 			if (held?.isBot) continue;
 			const id = huntId(c.id);
 			const box = getCreatureBox(c);
-			const lasts = held !== undefined || (c.kind === 'centipede' && c.frozenSec > 0 && this.reserved.has(id));
+			const heldByActiveHuman = heldId > 0 && this.players.some((p) => p.playerId === heldId);
+			const lasts =
+				heldByActiveHuman ||
+				((c.kind === 'centipede' || c.kind === 'jelly') && c.frozenSec > 0 && this.reserved.has(id));
 			this.review(id, box, present, lasts);
 		}
 		const seekers = session.seekers ?? [];

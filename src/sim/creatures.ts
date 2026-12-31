@@ -2,8 +2,8 @@
 Description: Simulation of the creatures of Worm Hunt rounds 2-4 (see creatureDefs.ts).
 
 CreatureField owns every creature of the running round. GameSession feeds it the riders once
-per tick, tells it about cells that riders jump over, and answers its questions about the
-arena; it reports which creatures changed, what happened, and which white spires came free.
+per tick, tells it when riders drive under airborne trail arcs, and answers its questions about
+the arena; it reports which creatures changed, what happened, and which white spires came free.
 Ground creatures live on grid intersections, flyers glide along straight legs.
 ***********************************************************************************/
 
@@ -27,21 +27,20 @@ import {
 	type CreatureState,
 	type GlideState,
 	HUNTER_CHASE_SPEED,
-	HUNTER_CLAMP_SEC,
 	HUNTER_CLAMP_SPEED_SCALE,
-	HUNTER_CLAMP_TRAIL_LENGTH,
 	HUNTER_NOTICE_RADIUS,
 	HUNTER_PATROL_SPEED,
 	type HunterState,
 	JELLY_DRIFT_SPEED,
+	JELLY_FROZEN_SEC,
 	JELLY_POP_MAX_Y,
 	JELLY_POP_RADIUS,
 	type JellyState,
 	MAX_MOTHS_PER_RIDER,
 	MOTH_COLLECTOR_RADIUS,
+	MOTH_EAT_RATE_PER_SEC,
 	MOTH_NOTICE_RADIUS,
 	MOTH_ROAM_SPEED,
-	MOTH_TRAIL_BITE,
 	type MothState,
 	ROUND_CREATURES,
 	STRIDER_CLEARANCE,
@@ -57,9 +56,12 @@ import {
 	getJellyHeight,
 	glideX,
 	glideZ,
-	isCreatureDown
+	hasCentipedeCell,
+	isCreatureDown,
+	isOnCentipedeCellSide
 } from '../shared/creatureDefs.js';
 import {
+	FLOOR_TRAIL_LENGTH,
 	MAX_TRAIL_LENGTH,
 	POWER_COLLECTORS,
 	WORM_INNER_QUADRANT_BOUNDS,
@@ -81,6 +83,7 @@ export interface CreatureRider extends SeekerRider {
 	tailX: number;
 	tailZ: number;
 	trailLength: number;
+	trailLengthLimit: number;
 	hasSeeker: boolean;
 }
 
@@ -95,6 +98,8 @@ export interface CreatureArena {
 	isVehicleNear(gx: number, gz: number, manhattan: number): boolean;
 	/** Chases away the rider's Seeker. */
 	scareSeeker(playerId: number): void;
+	/** World spot of a befriended Seeker hovering in front of crab `creatureId`, or null. */
+	getCrabDistraction(creatureId: number): { x: number; z: number } | null;
 }
 
 /** A white spire set free at a cell. */
@@ -106,7 +111,7 @@ export interface FreedSpire {
 
 /** How the creatures hold back one rider right now. */
 export interface RiderBurden {
-	trailPenalty: number;
+	trailDrainRate: number;
 	trailCap: number;
 	speedScale: number;
 }
@@ -121,6 +126,8 @@ interface Entry<S extends CreatureState = CreatureState> {
 	waitSec: number;
 	/** Centipede: still inside the loop it was caught in last. Crab: open to a hit since the last tick. */
 	latched: boolean;
+	/** Whole centipede: bitmask of cuttable body cell indices currently open to a rider approaching from the side. */
+	openMask: number;
 	/** Hunter: time left to catch its target. */
 	chaseSec: number;
 	/** Moth: has reached the trail it is after. */
@@ -142,7 +149,7 @@ const GAIT: readonly number[] = [0, 3, 1, 2];
 const CHASE_LEG_SEC = 0.2;
 const HUNTER_CATCH_RADIUS = 4.0;
 const HUNTER_SCARE_RADIUS = 11.0;
-const MOTH_APPROACH_SPEED = 32.0;
+const MOTH_APPROACH_SPEED = 58.0;
 const CRAB_REACH_CELLS = 4;
 
 function approachAngle(from: number, to: number, maxStep: number): number {
@@ -219,7 +226,10 @@ export class CreatureField {
 			const s = e.state;
 			if (s.beatenSec >= 0 || !isCreatureDown(s)) continue;
 			if (s.kind === 'centipede') {
-				for (let i = 0; i < s.cells.length; i += 2) visit(s.cells[i], s.cells[i + 1], false);
+				for (let i = 0; i < s.cells.length; i += 2) {
+					if (s.part === 'whole' && (e.openMask & (1 << (i >> 1))) !== 0) continue;
+					visit(s.cells[i], s.cells[i + 1], false);
+				}
 			} else if (s.kind === 'crab') {
 				if (!e.latched) visit(s.gx, s.gz, false);
 			} else if (s.kind === 'strider') {
@@ -236,22 +246,24 @@ export class CreatureField {
 			(e) =>
 				e.state.beatenSec < 0 &&
 				isCreatureDown(e.state) &&
-				((e.state.kind === 'centipede' && e.state.part !== 'whole') || e.state.kind === 'strider')
+				((e.state.kind === 'centipede' && e.state.part !== 'whole') ||
+					(e.state.kind === 'jelly' && e.state.frozenSec > 0) ||
+					e.state.kind === 'strider')
 		);
 	}
 
 	public getBurden(playerId: number): RiderBurden {
-		let moths = 0;
+		let feedingMoth = false;
 		let clamped = false;
 		for (const e of this.entries) {
 			const s = e.state;
 			if (s.beatenSec >= 0) continue;
-			if (s.kind === 'moth' && s.ownerId === playerId && e.feeding) moths++;
+			if (s.kind === 'moth' && s.ownerId === playerId && e.feeding) feedingMoth = true;
 			if (s.kind === 'hunter' && s.mode === 'clamped' && s.targetId === playerId) clamped = true;
 		}
 		return {
-			trailPenalty: moths * MOTH_TRAIL_BITE,
-			trailCap: clamped ? HUNTER_CLAMP_TRAIL_LENGTH : MAX_TRAIL_LENGTH,
+			trailDrainRate: feedingMoth ? MOTH_EAT_RATE_PER_SEC : 0,
+			trailCap: MAX_TRAIL_LENGTH,
 			speedScale: clamped ? HUNTER_CLAMP_SPEED_SCALE : 1
 		};
 	}
@@ -328,22 +340,14 @@ export class CreatureField {
 		}
 	}
 
-	/** A rider is in the air above (gx, gz). `trailBelow`: with a light trail under it. */
-	public onJumpedOver(playerId: number, gx: number, gz: number, trailBelow: boolean): void {
+	/** A grounded rider drove under an airborne light-trail arc (full or partial) at (gx, gz). */
+	public onDroveUnderTrail(playerId: number, gx: number, gz: number): void {
 		for (const e of this.entries) {
 			const s = e.state;
 			if (s.beatenSec >= 0 || !isCreatureDown(s)) continue;
-			if (s.kind === 'hunter' && trailBelow && s.mode === 'clamped' && s.targetId === playerId) {
+			if (s.kind === 'hunter' && s.mode === 'clamped' && s.targetId === playerId) {
 				this.beat(e, playerId, gridToWorld(gx), gridToWorld(gz));
 				return;
-			}
-			if (s.kind === 'centipede' && s.part === 'whole') {
-				for (let i = 0; i < s.cells.length; i += 2) {
-					if (s.cells[i] === gx && s.cells[i + 1] === gz) {
-						this.cutCentipede(e as Entry<CentipedeState>, i / 2, playerId);
-						return;
-					}
-				}
 			}
 		}
 	}
@@ -374,6 +378,13 @@ export class CreatureField {
 						s.stepElapsedSec = s.stepDurationSec;
 						this.report('freeze', e, rider?.playerId);
 					}
+				}
+			} else if (s.kind === 'jelly' && s.frozenSec > 0) {
+				const gx = worldToGrid(s.fromX);
+				const gz = worldToGrid(s.fromZ);
+				if (isLooped(gx, gz)) {
+					const rider = this.nearestRider(s.fromX, s.fromZ);
+					this.beat(e, rider?.playerId, s.fromX, s.fromZ);
 				}
 			} else if (s.kind === 'strider') {
 				for (let i = 0; i < s.feet.length; i++) {
@@ -558,8 +569,8 @@ export class CreatureField {
 			const z = gridToWorld(gz);
 			const glide: GlideState = { fromX: x, fromZ: z, toX: x, toZ: z, legElapsedSec: 0, legDurationSec: 0.5 };
 			if (kind === 'moth') state = { ...base, ...glide, kind, ownerId: 0 };
-			else if (kind === 'hunter') state = { ...base, ...glide, kind, mode: 'patrol', targetId: 0, clampSec: 0 };
-			else state = { ...base, ...glide, kind };
+			else if (kind === 'hunter') state = { ...base, ...glide, kind, mode: 'patrol', targetId: 0 };
+			else state = { ...base, ...glide, kind, frozenSec: 0 };
 		}
 		return this.addEntry(state, spires);
 	}
@@ -571,6 +582,7 @@ export class CreatureField {
 			changed: false,
 			waitSec: 0,
 			latched: false,
+			openMask: 0,
 			chaseSec: 0,
 			feeding: false,
 			goalGX: -1,
@@ -654,6 +666,22 @@ export class CreatureField {
 		};
 	}
 
+	/** Bitmask of cuttable body cells currently open because a driving ground rider is on an open side. */
+	private getCentipedeOpenMask(s: CentipedeState): number {
+		if (s.part !== 'whole') return 0;
+		const n = s.cells.length / 2;
+		let mask = 0;
+		for (let i = CENTIPEDE_MIN_HALF_CELLS; i <= n - 1 - CENTIPEDE_MIN_HALF_CELLS; i++) {
+			for (const r of this.riders) {
+				if (r.state === VEHICLE_STATE.DRIVING && !r.airborne && isOnCentipedeCellSide(s, i, r.worldX, r.worldZ)) {
+					mask |= 1 << i;
+					break;
+				}
+			}
+		}
+		return mask;
+	}
+
 	private stepCentipede(e: Entry<CentipedeState>, dt: number): void {
 		const s = e.state;
 		if (s.frozenSec > 0) {
@@ -661,40 +689,67 @@ export class CreatureField {
 			if (s.frozenSec === 0) this.report('thaw', e);
 			return;
 		}
-		s.stepElapsedSec = Math.min(s.stepDurationSec, s.stepElapsedSec + dt);
-		if (s.stepElapsedSec < s.stepDurationSec || e.waitSec > 0) return;
 
-		const hx = s.cells[0];
-		const hz = s.cells[1];
-		const bounds = WORM_INNER_QUADRANT_BOUNDS[this.round];
-		let best: readonly [number, number] | null = null;
-		let bestScore = -Infinity;
-		for (const [dx, dz] of DIRS) {
-			const nx = hx + dx;
-			const nz = hz + dz;
-			if (!this.isOpen(nx, nz) || this.arena.hasTrail(nx, nz) || this.arena.hasTrailBetween(hx, hz, nx, nz)) continue;
-			if (this.arena.hasSpire(nx, nz) || this.isCellTaken(nx, nz) || this.arena.isVehicleNear(nx, nz, 2)) continue;
-			const straight = nx - hx === hx - s.cells[2] && nz - hz === hz - s.cells[3];
-			// Keep away from its own body so that it does not trap itself, and from the edge of the arena
-			let room = 0;
-			for (const [ox, oz] of DIRS) if (this.isOpen(nx + ox * 2, nz + oz * 2) && !this.isCellTaken(nx + ox, nz + oz)) room++;
-			const edge = Math.min(nx - bounds.minGX, bounds.maxGX - nx, nz - bounds.minGZ, bounds.maxGZ - nz);
-			const score = (straight ? 1.6 : 0) + room * 1.1 + Math.min(5, edge) * 0.2 + this.rand() * 2.2;
-			if (score > bestScore) {
-				bestScore = score;
-				best = [nx, nz];
+		const wasOpenMask = e.openMask;
+		let riderCuttingIn = false;
+		if (s.part === 'whole') {
+			const n = s.cells.length / 2;
+			for (let i = CENTIPEDE_MIN_HALF_CELLS; i <= n - 1 - CENTIPEDE_MIN_HALF_CELLS; i++) {
+				if ((wasOpenMask & (1 << i)) === 0) continue;
+				const cx = s.cells[i * 2];
+				const cz = s.cells[i * 2 + 1];
+				const x = gridToWorld(cx);
+				const z = gridToWorld(cz);
+				for (const r of this.riders) {
+					if (r.state !== VEHICLE_STATE.DRIVING || r.airborne) continue;
+					if (r.nextGX === cx && r.nextGZ === cz && !hasCentipedeCell(s, r.gx, r.gz)) {
+						riderCuttingIn = true;
+						if (Math.hypot(r.worldX - x, r.worldZ - z) < 4.6) {
+							this.cutCentipede(e, i, r.playerId);
+							return;
+						}
+					}
+				}
 			}
 		}
-		if (!best) {
-			e.waitSec = 0.3;
-			return;
+
+		s.stepElapsedSec = Math.min(s.stepDurationSec, s.stepElapsedSec + dt);
+		if (s.stepElapsedSec >= s.stepDurationSec && e.waitSec <= 0 && !riderCuttingIn) {
+			const hx = s.cells[0];
+			const hz = s.cells[1];
+			const bounds = WORM_INNER_QUADRANT_BOUNDS[this.round];
+			let best: readonly [number, number] | null = null;
+			let bestScore = -Infinity;
+			for (const [dx, dz] of DIRS) {
+				const nx = hx + dx;
+				const nz = hz + dz;
+				if (!this.isOpen(nx, nz) || this.arena.hasTrail(nx, nz) || this.arena.hasTrailBetween(hx, hz, nx, nz)) continue;
+				if (this.arena.hasSpire(nx, nz) || this.isCellTaken(nx, nz) || this.arena.isVehicleNear(nx, nz, 2)) continue;
+				const straight = nx - hx === hx - s.cells[2] && nz - hz === hz - s.cells[3];
+				// Keep away from its own body so that it does not trap itself, and from the edge of the arena
+				let room = 0;
+				for (const [ox, oz] of DIRS) if (this.isOpen(nx + ox * 2, nz + oz * 2) && !this.isCellTaken(nx + ox, nz + oz)) room++;
+				const edge = Math.min(nx - bounds.minGX, bounds.maxGX - nx, nz - bounds.minGZ, bounds.maxGZ - nz);
+				const score = (straight ? 1.6 : 0) + room * 1.1 + Math.min(5, edge) * 0.2 + this.rand() * 2.2;
+				if (score > bestScore) {
+					bestScore = score;
+					best = [nx, nz];
+				}
+			}
+			if (!best) {
+				e.waitSec = 0.3;
+			} else {
+				s.cells.unshift(best[0], best[1]);
+				s.tailGZ = s.cells.pop()!;
+				s.tailGX = s.cells.pop()!;
+				s.stepElapsedSec = 0;
+				e.changed = true;
+				this.hazardsDirty = true;
+			}
 		}
-		s.cells.unshift(best[0], best[1]);
-		s.tailGZ = s.cells.pop()!;
-		s.tailGX = s.cells.pop()!;
-		s.stepElapsedSec = 0;
-		e.changed = true;
-		this.hazardsDirty = true;
+
+		e.openMask = this.getCentipedeOpenMask(s);
+		if (e.openMask !== wasOpenMask) this.hazardsDirty = true;
 	}
 
 	/** Splits a whole centipede at body cell `index`: the front half keeps the head, the rear half crawls on by itself. */
@@ -716,6 +771,7 @@ export class CreatureField {
 		s.tailGZ = s.cells[cut * 2 - 1];
 		s.stepElapsedSec = CENTIPEDE_HALF_STEP_SEC;
 		s.stepDurationSec = CENTIPEDE_HALF_STEP_SEC;
+		e.openMask = 0;
 		const rearEntry = this.addEntry(rear, e.spires.splice(1));
 		// Both halves reel for a moment
 		e.waitSec = rearEntry.waitSec = 0.9;
@@ -735,10 +791,12 @@ export class CreatureField {
 			const rider = this.getRider(s.ownerId);
 			const x = s.fromX;
 			const z = s.fromZ;
-			if (!rider) {
+			// Break away if the rider crashed/left OR once the trail has been eaten down to default length (20u)
+			if (!rider || rider.trailLengthLimit <= FLOOR_TRAIL_LENGTH + 1e-3) {
 				s.ownerId = 0;
 				e.feeding = false;
-				e.waitSec = 3;
+				delete s.feeding;
+				e.waitSec = 3.5;
 				this.glideOn(s, x, z, MOTH_ROAM_SPEED, 12, 30);
 				this.report('leave', e);
 				return;
@@ -752,7 +810,11 @@ export class CreatureField {
 				s.fromX = s.toX = x + (dx / d) * move;
 				s.fromZ = s.toZ = z + (dz / d) * move;
 			}
-			if (d < 4) e.feeding = true;
+			if (d < 4 && !e.feeding) {
+				e.feeding = true;
+				s.feeding = true;
+				e.changed = true;
+			}
 			const col = POWER_COLLECTORS[this.round];
 			if (e.feeding && Math.hypot(s.fromX - col.worldX, s.fromZ - col.worldZ) <= MOTH_COLLECTOR_RADIUS) {
 				this.beat(e, rider.playerId, s.fromX, s.fromZ);
@@ -766,15 +828,29 @@ export class CreatureField {
 			let best: CreatureRider | null = null;
 			let bestD = MOTH_NOTICE_RADIUS;
 			for (const r of this.riders) {
-				if (r.state !== VEHICLE_STATE.DRIVING || r.trailLength < 15) continue;
+				// Moths only eat trails longer than the default 20u length
+				if (
+					r.state !== VEHICLE_STATE.DRIVING ||
+					r.inCinematic ||
+					r.trailLengthLimit <= FLOOR_TRAIL_LENGTH + 0.5 ||
+					r.trailLength <= FLOOR_TRAIL_LENGTH + 0.5
+				) {
+					continue;
+				}
 				const d = Math.hypot(r.tailX - x, r.tailZ - z);
 				if (d >= bestD) continue;
-				if (this.entries.filter((o) => o.state.kind === 'moth' && o.state.ownerId === r.playerId).length >= MAX_MOTHS_PER_RIDER) continue;
+				if (
+					this.entries.filter((o) => o.state.kind === 'moth' && o.state.beatenSec < 0 && o.state.ownerId === r.playerId).length >=
+					MAX_MOTHS_PER_RIDER
+				) {
+					continue;
+				}
 				bestD = d;
 				best = r;
 			}
 			if (best) {
 				s.ownerId = best.playerId;
+				delete s.feeding;
 				s.fromX = s.toX = x;
 				s.fromZ = s.toZ = z;
 				this.report('feed', e, best.playerId);
@@ -795,12 +871,12 @@ export class CreatureField {
 		const s = e.state;
 		if (s.mode === 'clamped') {
 			const rider = this.getRider(s.targetId);
-			s.clampSec = Math.max(0, s.clampSec - dt);
 			if (rider) {
 				s.fromX = s.toX = rider.worldX;
 				s.fromZ = s.toZ = rider.worldZ;
+			} else {
+				this.hunterBreakOff(e, s.fromX, s.fromZ, 6);
 			}
-			if (!rider || s.clampSec <= 0) this.hunterBreakOff(e, s.fromX, s.fromZ, 6);
 			return;
 		}
 
@@ -810,7 +886,7 @@ export class CreatureField {
 		if (s.mode === 'chase') {
 			const rider = this.getRider(s.targetId);
 			e.chaseSec -= dt;
-			if (!rider || e.chaseSec <= 0) {
+			if (!rider || rider.inCinematic || e.chaseSec <= 0) {
 				this.hunterBreakOff(e, x, z, 3);
 				return;
 			}
@@ -824,7 +900,6 @@ export class CreatureField {
 			}
 			if (d < HUNTER_CATCH_RADIUS && !rider.airborne) {
 				s.mode = 'clamped';
-				s.clampSec = HUNTER_CLAMP_SEC;
 				this.report('clamp', e, rider.playerId);
 				return;
 			}
@@ -847,7 +922,9 @@ export class CreatureField {
 				x,
 				z,
 				HUNTER_NOTICE_RADIUS,
-				(r) => !this.entries.some((o) => o.state.kind === 'hunter' && o.state.targetId === r.playerId && o.state.beatenSec < 0)
+				(r) =>
+					!r.inCinematic &&
+					!this.entries.some((o) => o.state.kind === 'hunter' && o.state.targetId === r.playerId && o.state.beatenSec < 0)
 			);
 			if (rider) {
 				s.mode = 'chase';
@@ -872,7 +949,6 @@ export class CreatureField {
 		if (s.mode === 'clamped') this.report('release', e, s.targetId);
 		s.mode = 'patrol';
 		s.targetId = 0;
-		s.clampSec = 0;
 		e.waitSec = restSec;
 		e.changed = true;
 		this.glideOn(s, x, z, HUNTER_PATROL_SPEED * 1.5, 30, 60);
@@ -884,15 +960,31 @@ export class CreatureField {
 
 	private stepJelly(e: Entry<JellyState>, dt: number): void {
 		const s = e.state;
+		if (s.frozenSec > 0) {
+			s.frozenSec = Math.max(0, s.frozenSec - dt);
+			if (s.frozenSec === 0) {
+				this.glideOn(s, s.fromX, s.fromZ, JELLY_DRIFT_SPEED, 12, 30);
+				this.report('thaw', e);
+			}
+			return;
+		}
 		s.legElapsedSec += dt;
 		const x = glideX(s);
 		const z = glideZ(s);
 		if (getJellyHeight(s) <= JELLY_POP_MAX_Y) {
 			const rider = this.nearestRider(x, z, JELLY_POP_RADIUS, (r) => r.airborne);
 			if (rider) {
-				s.fromX = s.toX = x;
-				s.fromZ = s.toZ = z;
-				this.beat(e, rider.playerId, x, z);
+				const gx = worldToGrid(x);
+				const gz = worldToGrid(z);
+				const [fx, fz] = this.isOpen(gx, gz) ? [gx, gz] : this.findSpireCell(gx, gz);
+				const wx = gridToWorld(fx);
+				const wz = gridToWorld(fz);
+				s.fromX = s.toX = wx;
+				s.fromZ = s.toZ = wz;
+				s.legElapsedSec = 0;
+				s.legDurationSec = 1;
+				s.frozenSec = JELLY_FROZEN_SEC;
+				this.report('freeze', e, rider.playerId);
 				return;
 			}
 		}
@@ -1090,43 +1182,60 @@ export class CreatureField {
 			}
 		}
 
-		const target = this.nearestRider(x, z, CRAB_NOTICE_RADIUS);
-		const targetId = target ? target.playerId : 0;
-		if (targetId !== s.targetId) {
-			s.targetId = targetId;
-			e.changed = true;
-		}
-		// Startled while someone is right at its back: it stops turning
-		const cornered = target !== null && this.isBehindCrab(s, target) && Math.hypot(target.worldX - x, target.worldZ - z) < 11;
-		if (target && !cornered) {
-			s.facing = approachAngle(s.facing, Math.atan2(target.worldX - x, target.worldZ - z), CRAB_TURN_RATE * dt);
-		}
-
-		// Sidles along, mostly at right angles to where it looks
-		if (e.waitSec <= 0 && s.stepElapsedSec >= CRAB_STEP_SEC && !cornered) {
-			e.waitSec = CRAB_STEP_INTERVAL_SEC * (0.8 + this.rand() * 0.4);
-			let best: readonly [number, number] | null = null;
-			let bestScore = -Infinity;
-			for (const [dx, dz] of DIRS) {
-				const nx = s.gx + dx;
-				const nz = s.gz + dz;
-				if (!this.isOpen(nx, nz) || this.arena.hasTrail(nx, nz) || this.arena.hasTrailBetween(s.gx, s.gz, nx, nz)) continue;
-				if (this.arena.hasSpire(nx, nz) || this.isCellTaken(nx, nz, e, 1) || this.arena.isVehicleNear(nx, nz, 2)) continue;
-				const sideways = 1 - Math.abs(dx * Math.sin(s.facing) + dz * Math.cos(s.facing));
-				const score = sideways * 2 + this.rand() * 1.5 - (nx === s.fromGX && nz === s.fromGZ ? 1 : 0);
-				if (score > bestScore) {
-					bestScore = score;
-					best = [nx, nz];
-				}
-			}
-			if (best) {
-				s.fromGX = s.gx;
-				s.fromGZ = s.gz;
-				s.gx = best[0];
-				s.gz = best[1];
-				s.stepElapsedSec = 0;
+		const bait = this.arena.getCrabDistraction(s.id);
+		if (bait) {
+			if (s.targetId !== 0 || s.baitX !== bait.x || s.baitZ !== bait.z) {
+				s.targetId = 0;
+				s.baitX = bait.x;
+				s.baitZ = bait.z;
 				e.changed = true;
-				this.hazardsDirty = true;
+			}
+			// Mesmerized by the Seeker hovering in front of it: faces the Seeker and holds its ground
+			s.facing = approachAngle(s.facing, Math.atan2(bait.x - x, bait.z - z), CRAB_TURN_RATE * dt);
+		} else {
+			if (s.baitX !== undefined || s.baitZ !== undefined) {
+				delete s.baitX;
+				delete s.baitZ;
+				e.changed = true;
+			}
+			const target = this.nearestRider(x, z, CRAB_NOTICE_RADIUS);
+			const targetId = target ? target.playerId : 0;
+			if (targetId !== s.targetId) {
+				s.targetId = targetId;
+				e.changed = true;
+			}
+			// Startled while someone is right at its back: it stops turning
+			const cornered = target !== null && this.isBehindCrab(s, target) && Math.hypot(target.worldX - x, target.worldZ - z) < 11;
+			if (target && !cornered) {
+				s.facing = approachAngle(s.facing, Math.atan2(target.worldX - x, target.worldZ - z), CRAB_TURN_RATE * dt);
+			}
+
+			// Sidles along, mostly at right angles to where it looks
+			if (e.waitSec <= 0 && s.stepElapsedSec >= CRAB_STEP_SEC && !cornered) {
+				e.waitSec = CRAB_STEP_INTERVAL_SEC * (0.8 + this.rand() * 0.4);
+				let best: readonly [number, number] | null = null;
+				let bestScore = -Infinity;
+				for (const [dx, dz] of DIRS) {
+					const nx = s.gx + dx;
+					const nz = s.gz + dz;
+					if (!this.isOpen(nx, nz) || this.arena.hasTrail(nx, nz) || this.arena.hasTrailBetween(s.gx, s.gz, nx, nz)) continue;
+					if (this.arena.hasSpire(nx, nz) || this.isCellTaken(nx, nz, e, 1) || this.arena.isVehicleNear(nx, nz, 2)) continue;
+					const sideways = 1 - Math.abs(dx * Math.sin(s.facing) + dz * Math.cos(s.facing));
+					const score = sideways * 2 + this.rand() * 1.5 - (nx === s.fromGX && nz === s.fromGZ ? 1 : 0);
+					if (score > bestScore) {
+						bestScore = score;
+						best = [nx, nz];
+					}
+				}
+				if (best) {
+					s.fromGX = s.gx;
+					s.fromGZ = s.gz;
+					s.gx = best[0];
+					s.gz = best[1];
+					s.stepElapsedSec = 0;
+					e.changed = true;
+					this.hazardsDirty = true;
+				}
 			}
 		}
 

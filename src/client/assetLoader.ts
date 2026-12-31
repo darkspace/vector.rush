@@ -178,6 +178,7 @@ export async function preloadAllGameAssets(): Promise<void> {
 		'assets/meshes/prototype.gltf?v=proto_v7',
 		'assets/meshes/hyperdrone.gltf?v=drone_v5',
 		'assets/meshes/holocycle.gltf?v=holo_v1',
+		'assets/meshes/rover.gltf?v=rover_v2',
 		'assets/meshes/introVehicle.gltf?v=dronecam',
 		'assets/meshes/reactor.gltf?v=reactor_v2',
 		'assets/meshes/vehicleKey.gltf?v=key_v1',

@@ -21,6 +21,8 @@ export const spectrumVertexShader = `
 precision highp float;
 uniform float uTime;
 uniform float uBass;
+uniform float uBeat;
+uniform float uBeatPhase;
 uniform float uMid;
 uniform float uTreble;
 uniform float uLevel;
@@ -41,17 +43,18 @@ void main() {
 	float theta = (abs(position.x) > 0.0001 || abs(position.z) > 0.0001) ? atan(position.z, position.x) : 0.0;
 	float phi = acos(clamp(normal.y, -1.0, 1.0));
 
-	// Low-frequency bass breathing & traveling shockwaves (radial and polar symmetric)
-	float bassThrob = uBass * 0.22 * sin(phi * 4.0 - mod(uTime * 3.5, 6.2831853));
-	float bassBulge = uBass * 0.18 * (1.0 - abs(normal.y));
+	// Punchy whole-orb kick expansion + equatorial bass swell + traveling polar shockwave
+	float beatPump = uBeat * 0.34 + uBass * 0.12;
+	float bassBulge = (uBass * 0.22 + uBeat * 0.26) * (1.0 - abs(normal.y));
+	float bassThrob = (uBass * 0.22 + uBeat * 0.24) * sin(phi * 4.0 - uBeatPhase);
 
 	// Mid-frequency harmonic ripples (symmetric around Y axis)
-	float midRipple = uMid * 0.16 * sin(phi * 8.0 - mod(uTime * 4.0, 6.2831853)) * cos(theta * 6.0);
+	float midRipple = uMid * 0.15 * sin(phi * 8.0 - mod(uTime * 4.0, 6.2831853)) * cos(theta * 6.0);
 
 	// High-frequency treble crystalline ridges
-	float trebleSpikes = uTreble * 0.12 * sin(phi * 16.0 + mod(uTime * 5.0, 6.2831853)) * sin(theta * 12.0);
+	float trebleSpikes = uTreble * 0.11 * sin(phi * 16.0 + mod(uTime * 5.0, 6.2831853)) * sin(theta * 12.0);
 
-	float totalDisp = bassThrob + bassBulge + midRipple + trebleSpikes;
+	float totalDisp = beatPump + bassBulge + bassThrob + midRipple + trebleSpikes;
 	vDisplacement = totalDisp;
 
 	// Purely radial displacement along normal vector: guarantees zero translation of center
@@ -67,6 +70,8 @@ export const spectrumFragmentShader = `
 precision highp float;
 uniform float uTime;
 uniform float uBass;
+uniform float uBeat;
+uniform float uBeatPhase;
 uniform float uMid;
 uniform float uTreble;
 uniform float uLevel;
@@ -101,47 +106,52 @@ void main() {
 	float NdotV = max(0.0, dot(N, V));
 
 	// Fresnel rim highlight
-	float fresnel = pow(1.0 - NdotV, 2.5);
+	float fresnel = pow(1.0 - NdotV, 2.3);
 
 	// Equalizer latitude rings along Y (-2.625 to +2.625)
 	float normY = clamp((vPosition.y + 2.625) / 5.25, 0.0, 1.0);
-	float eqRings = sin(normY * 40.0 - mod(uTime * 2.0, 6.2831853));
-	float eqLine = smoothstep(0.72, 0.96, eqRings);
+	float eqRings = sin(normY * 40.0 - mod(uTime * 2.2, 6.2831853) - uBeat * 1.4);
+	float eqLine = smoothstep(0.68, 0.95, eqRings);
 
 	// Frequency band assignment across latitude:
-	// Bottom: Bass; Middle: Mid-range; Top: Treble
+	// Bottom/Lower-mid: Bass & Beat; Middle: Mid-range; Top: Treble
+	float bassBand = max(uBass, uBeat * 1.15);
 	float bandEnergy = 0.0;
-	if (normY < 0.35) {
-		bandEnergy = mix(uBass, uMid, normY / 0.35);
-	} else if (normY < 0.70) {
-		bandEnergy = mix(uMid, uTreble, (normY - 0.35) / 0.35);
+	if (normY < 0.42) {
+		bandEnergy = mix(bassBand, uMid, normY / 0.42);
+	} else if (normY < 0.74) {
+		bandEnergy = mix(uMid, uTreble, (normY - 0.42) / 0.32);
 	} else {
-		bandEnergy = mix(uTreble, uLevel, (normY - 0.70) / 0.30);
+		bandEnergy = mix(uTreble, uLevel, (normY - 0.74) / 0.26);
 	}
 
-	// Spectral color gradient shifted by audio energy and time
-	float spectrumPhase = normY * 1.5 + mod(uTime * 0.25, 1.0) + vDisplacement * 1.0 + bandEnergy * 0.35;
+	// Spectral color gradient shifted by audio energy, beat displacement, and time
+	float spectrumPhase = normY * 1.4 + mod(uTime * 0.25, 1.0) + vDisplacement * 0.85 + bandEnergy * 0.30 + uBeat * 0.22;
 	vec3 audioRainbow = spectralColor(spectrumPhase);
 
-	// Core body color blended with player's selected vehicle color (balanced, non-overpowering)
-	vec3 baseColor = mix(uVehicleColor * 0.65, audioRainbow * 0.75, 0.50);
+	// Core body color blended with player's selected vehicle color (deeper at rest so beats pop!)
+	vec3 baseColor = mix(uVehicleColor * 0.65, audioRainbow * 0.78, 0.48);
 
-	// Controlled emissive equalizer bands (subtle glow, no bloom blowout)
-	vec3 eqGlow = audioRainbow * eqLine * (0.28 + bandEnergy * 0.50);
+	// Equalizer bands flare sharply on bass hits
+	vec3 eqGlow = audioRainbow * eqLine * (0.20 + bandEnergy * 0.52 + uBeat * 0.42);
 
-	// Controlled bass rhythmic beat pulse (subtle pulse, reduced maximum whiteness)
-	float beatFlash = smoothstep(0.75, 0.98, uBass) * 0.14;
-	vec3 flashColor = vec3(1.0, 0.95, 0.9) * beatFlash;
+	// Traveling bass shockwave band sweeping upward across the orb on kicks
+	float shockWave = pow(max(0.0, 0.5 + 0.5 * sin(normY * 6.28318 - uBeatPhase * 1.25)), 4.0);
+	vec3 beatShockGlow = mix(uVehicleColor, audioRainbow, 0.45) * shockWave * uBeat * 0.55;
 
-	// Sleek rim highlight without blinding bloom corona
-	vec3 rimGlow = (uVehicleColor * 0.60 + audioRainbow * 0.40) * fresnel * (0.45 + uTreble * 0.45);
+	// Crisp rhythmic beat core flash (vehicle-tinted so it punches vividly without flat whiteout)
+	float beatFlash = uBeat * uBeat * 0.40;
+	vec3 flashColor = mix(uVehicleColor, vec3(1.0, 0.96, 0.92), 0.55) * beatFlash;
+
+	// Rim corona expands & brightens clearly on every bass beat
+	vec3 rimGlow = (uVehicleColor * 0.55 + audioRainbow * 0.45) * fresnel * (0.36 + uTreble * 0.38 + uBeat * 0.72);
 
 	// Combine passes
-	vec3 color = baseColor * (0.45 + bandEnergy * 0.35) + eqGlow + rimGlow + flashColor;
+	vec3 color = baseColor * (0.34 + bandEnergy * 0.32 + uBeat * 0.24) + eqGlow + beatShockGlow + rimGlow + flashColor;
 
 	// Subtle futuristic surface grid
 	float sphereGrid = smoothstep(0.48, 0.50, fract(vUv.x * 24.0)) + smoothstep(0.48, 0.50, fract(vUv.y * 16.0));
-	color += uVehicleColor * sphereGrid * 0.08;
+	color += uVehicleColor * sphereGrid * (0.07 + uBeat * 0.08);
 
 	// Materialization edge glow
 	float edgeDist = abs(vPosition.y - matY);
@@ -149,8 +159,8 @@ void main() {
 		color += vec3(0.8, 1.4, 1.8) * (1.0 - edgeDist / 0.15) * 1.5;
 	}
 
-	// Tightly bound peak luminance to eliminate excessive bloom glare
-	color = clamp(color, vec3(0.0), vec3(1.05));
+	// Keep peak luminance cleanly bounded so bloom pulses crisply on beats without glare blowout
+	color = clamp(color, vec3(0.0), vec3(1.30));
 
 	gl_FragColor = vec4(color, 1.0);
 }
@@ -170,6 +180,8 @@ export function createSpectrumOrb(initialColor: Color, renderOrder = 0): Vehicle
 	const uniforms = {
 		uTime: { value: 0.0 },
 		uBass: { value: 0.0 },
+		uBeat: { value: 0.0 },
+		uBeatPhase: { value: 0.0 },
 		uMid: { value: 0.0 },
 		uTreble: { value: 0.0 },
 		uLevel: { value: 0.0 },
@@ -227,6 +239,9 @@ export function createSpectrumOrb(initialColor: Color, renderOrder = 0): Vehicle
 			const audio = getMusicAudioAnalysis();
 			uniforms.uTime.value += params.dt;
 			uniforms.uBass.value = audio.bass;
+			uniforms.uBeat.value = audio.beat;
+			// Advance shockwave phase steadily and surge it forward on each bass hit
+			uniforms.uBeatPhase.value = (uniforms.uBeatPhase.value + params.dt * (2.8 + audio.beat * 7.5)) % (Math.PI * 2);
 			uniforms.uMid.value = audio.mid;
 			uniforms.uTreble.value = audio.treble;
 			uniforms.uLevel.value = audio.level;
@@ -236,7 +251,12 @@ export function createSpectrumOrb(initialColor: Color, renderOrder = 0): Vehicle
 					? Math.max(0.0, Math.min(1.0, params.materializeFraction ?? 1.0))
 					: 1.0;
 			}
-			const spinRate = params.isIdle ? 0.5 : 0.8;
+			// Lift center subtly on radial beat expansion so the bottom never clips into the floor
+			const beatLift = audio.beat * 0.26;
+			sphereMesh.position.y = SPECTRUM_RADIUS + beatLift;
+			wireMesh.position.y = SPECTRUM_RADIUS + beatLift;
+
+			const spinRate = (params.isIdle ? 0.5 : 0.8) + audio.beat * 0.55;
 			sphereMesh.rotation.y += params.dt * spinRate;
 			wireMesh.rotation.y = sphereMesh.rotation.y;
 		},

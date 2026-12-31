@@ -1807,6 +1807,8 @@ export interface MinigameHUDState {
 	wormsSpireCount?: number;
 	/** What to do about the thing the objective pointer aims at, if it aims at anything. */
 	wormsHint?: string;
+	/** 0..1 remaining trail above default 20u while a Light Moth is eating the viewed vehicle's tail (null/undefined otherwise). */
+	mothDrainFrac?: number | null;
 }
 
 export class MinigameHUD {
@@ -1824,6 +1826,7 @@ export class MinigameHUD {
 	private lastTimer = '';
 	private lastStatus = '';
 	private lastUrgent = false;
+	private lastMothUrgent = false;
 	private lastShowBar = false;
 	private lastCountdownBeepSec = -1;
 	private lastLaunchVisible = false;
@@ -1909,6 +1912,10 @@ export class MinigameHUD {
 			this.lastLaunchBeepSec = -1;
 			this.wasWaitingForLaunch = false;
 			this.goFlashUntilMs = 0;
+			if (this.lastMothUrgent) {
+				this.lastMothUrgent = false;
+				this.container.classList.remove('minigame-hud-moth-urgent');
+			}
 			this.setLaunchOverlay(false);
 		}
 	}
@@ -1930,6 +1937,7 @@ export class MinigameHUD {
 		let timerText = '';
 		let statusText = '';
 		let urgent = false;
+		let mothUrgent = false;
 		let showBar = false;
 		let barPct = 0;
 		let showLaunch = false;
@@ -2028,7 +2036,12 @@ export class MinigameHUD {
 					: state.wormsHint ||
 						(activeWorms > 0 ? 'BEAT THE CREATURES FOR THEIR WHITE SPIRES' : 'COLLECT WHITE SPIRES');
 			showBar = true;
-			barPct = total > 0 ? Math.max(0, Math.min(100, (collected / total) * 100)) : 0;
+			if (typeof state.mothDrainFrac === 'number' && Number.isFinite(state.mothDrainFrac)) {
+				mothUrgent = true;
+				barPct = Math.max(0, Math.min(100, state.mothDrainFrac * 100));
+			} else {
+				barPct = total > 0 ? Math.max(0, Math.min(100, (collected / total) * 100)) : 0;
+			}
 			this.lastCountdownBeepSec = -1;
 			this.lastLaunchBeepSec = -1;
 			this.wasWaitingForLaunch = false;
@@ -2140,6 +2153,10 @@ export class MinigameHUD {
 		if (urgent !== this.lastUrgent) {
 			this.lastUrgent = urgent;
 			this.container.classList.toggle('minigame-hud-urgent', urgent);
+		}
+		if (mothUrgent !== this.lastMothUrgent) {
+			this.lastMothUrgent = mothUrgent;
+			this.container.classList.toggle('minigame-hud-moth-urgent', mothUrgent);
 		}
 		if (showBar !== this.lastShowBar) {
 			this.lastShowBar = showBar;
@@ -2494,12 +2511,12 @@ export class SessionSummaryHUD {
 				p.bestSpireTimeSec !== null
 					? `${p.bestSpireTimeSec.toFixed(2)}s${p.bestSpireSector ? ` (S${String(p.bestSpireSector).padStart(2, '0')})` : ''}`
 					: '—';
-			const totalSpiresCaptured = p.coloredSpiresCaptured + p.centerSpiresCaptured;
-			const spiresText =
+			const totalSpiresCaptured =
+				p.coloredSpiresCaptured + p.centerSpiresCaptured + (p.wormSpiresCaptured ?? 0);
+			const raceWinsText =
 				p.firstPlaceFinishes > 0
-					? `${totalSpiresCaptured} / 16 <span class="ss-sub">(${p.firstPlaceFinishes}× 1st)</span>`
-					: `${totalSpiresCaptured} / 16`;
-			const wormSpiresCount = p.wormSpiresCaptured ?? 0;
+					? `<span class="ss-sub">${p.firstPlaceFinishes}</span> / ${MINIGAME_ROUND_COUNT}`
+					: `0 / ${MINIGAME_ROUND_COUNT}`;
 
 			html += `
 				<div class="ss-player-row${isLocal ? ' ss-player-local' : ''}" style="--pilot-color: ${colorCss};">
@@ -2529,11 +2546,11 @@ export class SessionSummaryHUD {
 						</div>
 						<div class="ss-stat">
 							<span class="ss-stat-label">SPIRES</span>
-							<span class="ss-stat-value">${spiresText}</span>
+							<span class="ss-stat-value">${totalSpiresCaptured}</span>
 						</div>
 						<div class="ss-stat">
-							<span class="ss-stat-label">WORM SPIRES</span>
-							<span class="ss-stat-value">${wormSpiresCount}</span>
+							<span class="ss-stat-label">RACE WINS</span>
+							<span class="ss-stat-value">${raceWinsText}</span>
 						</div>
 						<div class="ss-stat">
 							<span class="ss-stat-label">COLLIDE</span>

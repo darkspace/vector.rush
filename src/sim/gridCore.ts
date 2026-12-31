@@ -13,6 +13,7 @@ import {
 	DEFAULT_SPEEDPAD_COUNT,
 	DEFAULT_SPEED_TIER,
 	CENTERPIECE_RADIUS_GRID,
+	isOffsetInsideCenterpiece,
 	GRID_HALF_EXTENT,
 	GRID_SIZE,
 	GRID_SPACING,
@@ -22,10 +23,11 @@ import {
 	FLOOR_TRAIL_INTERSECTIONS,
 	FLOOR_TRAIL_LENGTH,
 	MAX_TRAIL_LENGTH,
+	MIN_TRAIL_INTERSECTIONS,
+	MIN_TRAIL_LENGTH,
 	getTargetTrailLength,
-	SPEEDPAD_TRAIL_INTERSECTIONS,
-	SPEEDPAD_TRAIL_LENGTH,
 	TRAIL_LENGTH_TRANSITION_RATE,
+	TRAIL_SHRINK_MIN_RATE_PER_SEC,
 	type ObstaclePlacement,
 	PICKUP_HEIGHT,
 	PICKUP_POINTS,
@@ -111,10 +113,11 @@ export {
 	FLOOR_TRAIL_INTERSECTIONS,
 	FLOOR_TRAIL_LENGTH,
 	MAX_TRAIL_LENGTH,
+	MIN_TRAIL_INTERSECTIONS,
+	MIN_TRAIL_LENGTH,
 	getTargetTrailLength,
-	SPEEDPAD_TRAIL_INTERSECTIONS,
-	SPEEDPAD_TRAIL_LENGTH,
 	TRAIL_LENGTH_TRANSITION_RATE,
+	TRAIL_SHRINK_MIN_RATE_PER_SEC,
 	type ObstaclePlacement,
 	PICKUP_HEIGHT,
 	PICKUP_POINTS,
@@ -274,6 +277,8 @@ export interface GridIntersectionEvent {
 	collided: boolean;
 	wrapped?: boolean;
 	collisionReason: CollisionReason;
+	/** Non-zero vehicleId of an airborne trail directly overhead when arriving grounded at `(gx, gz)` (sampled before trimming the outgoing tail). */
+	underAirVehicleId?: number;
 }
 
 /** A single turn / strafe / jump request sent by a client. */
@@ -784,14 +789,15 @@ export class GridArena {
 		this.rasterizeCenterpieces(true);
 	}
 
-	/** Makes the sculptures in the middle of the outer squares (or of just one square) solid, or removes them. */
+	/** Makes the octagonal sculptures in the middle of the outer squares (or of just one square) solid, or removes them. */
 	public rasterizeCenterpieces(active: boolean, squareIndex?: number): void {
 		const r = CENTERPIECE_RADIUS_GRID;
 		for (const sq of GRID_SQUARES) {
 			if (!sq.isOuter || (squareIndex !== undefined && sq.index !== squareIndex)) continue;
-			for (let gz = sq.centerGZ - r; gz <= sq.centerGZ + r; gz++) {
-				for (let gx = sq.centerGX - r; gx <= sq.centerGX + r; gx++) {
-					const idx = this.getIndex(gx, gz);
+			for (let dz = -r; dz <= r; dz++) {
+				for (let dx = -r; dx <= r; dx++) {
+					if (!isOffsetInsideCenterpiece(dx, dz)) continue;
+					const idx = this.getIndex(sq.centerGX + dx, sq.centerGZ + dz);
 					if (active) this.matrix[idx] |= OBSTACLE_TALL_BIT;
 					else this.matrix[idx] &= ~OBSTACLE_TALL_BIT;
 				}
@@ -1915,14 +1921,16 @@ export class GridVehicleState {
 	private reqJumpCount = 0;
 
 	public segmentClaimed = false;
-	/** FIFO queue of currently active arena-claimed segments, capped to dynamic trailLengthLimit (25 on speedpad, 50 on regular floor, 100 while a Seeker follows). */
+	/** FIFO queue of currently active arena-claimed segments, capped to dynamic trailLengthLimit (20 default, 100 while a Seeker follows). */
 	public activeTrail: ActiveTrailSegment[] = [];
+	/** Recently evicted trail segments (within MAX_TRAIL_LENGTH) retained so a befriended Seeker can regrow the trail from history. */
+	public evictedTrail: ActiveTrailSegment[] = [];
 	public speedpadBoosted = false;
 	public trailLengthLimit = FLOOR_TRAIL_LENGTH;
 	/** True while a Seeker follows this vehicle (set by GameSession each tick; raises trail limit to 100). */
 	public seekerBoost = false;
-	/** Trail length lost to feeding Light Moths, and the most a clamped-on Hunter leaves (both set by GameSession each tick). */
-	public trailPenalty = 0;
+	/** Continuous trail drain rate (units/sec) from a feeding Light Moth, and the most a clamped-on Hunter leaves (both set by GameSession each tick). */
+	public trailDrainRate = 0;
 	public trailCap = MAX_TRAIL_LENGTH;
 	/** Share of the normal top speed left while a Hunter hangs on (set by GameSession each tick). */
 	public speedScale = 1;
@@ -1982,10 +1990,11 @@ export class GridVehicleState {
 		this.reqJumpCount = 0;
 		this.segmentClaimed = false;
 		this.activeTrail.length = 0;
+		this.evictedTrail.length = 0;
 		this.speedpadBoosted = false;
 		this.trailLengthLimit = FLOOR_TRAIL_LENGTH;
 		this.seekerBoost = false;
-		this.trailPenalty = 0;
+		this.trailDrainRate = 0;
 		this.trailCap = MAX_TRAIL_LENGTH;
 		this.speedScale = 1;
 		this.slowdown = false;
@@ -2084,7 +2093,7 @@ export class GridVehicleState {
 		this.speedpadBoosted = !!s.speedpadBoosted;
 		this.trailLengthLimit =
 			typeof s.trailLengthLimit === 'number'
-				? Math.max(SPEEDPAD_TRAIL_LENGTH, Math.min(MAX_TRAIL_LENGTH, s.trailLengthLimit))
+				? Math.max(MIN_TRAIL_LENGTH, Math.min(MAX_TRAIL_LENGTH, s.trailLengthLimit))
 				: FLOOR_TRAIL_LENGTH;
 		this.autoBrakeDecel = 0.0;
 		this.collided = s.collided;
@@ -2130,29 +2139,57 @@ export class GridVehicleState {
 	/** Clears the tracked active-trail FIFO (call whenever vehicle trails are wiped from the arena). */
 	public clearActiveTrail(): void {
 		this.activeTrail.length = 0;
+		this.evictedTrail.length = 0;
 	}
 
-	/** Length `trailLengthLimit` is moving toward right now. */
+	/** Length `trailLengthLimit` is currently targeting (does NOT shrink when a Seeker breaks away). */
 	public getTrailTarget(): number {
-		const base = getTargetTrailLength(this.speedpadBoosted, this.seekerBoost);
-		return Math.max(SPEEDPAD_TRAIL_LENGTH, Math.min(this.trailCap, base - this.trailPenalty));
+		if (this.trailDrainRate > 0) {
+			return Math.max(FLOOR_TRAIL_LENGTH, Math.min(this.trailCap, this.trailLengthLimit));
+		}
+		if (this.seekerBoost) {
+			return Math.min(MAX_TRAIL_LENGTH, this.trailCap);
+		}
+		return Math.max(FLOOR_TRAIL_LENGTH, Math.min(this.trailCap, this.trailLengthLimit));
 	}
 
-	/** Smoothly slews `trailLengthLimit` toward `getTrailTarget()` proportionally to distance driven (no abrupt truncation). */
-	public advanceTrailLengthLimit(deltaDist: number): void {
-		if (deltaDist <= 0.0) return;
-		const target = this.getTrailTarget();
-		const step = deltaDist * TRAIL_LENGTH_TRANSITION_RATE;
-		if (this.trailLengthLimit > target) {
-			this.trailLengthLimit = Math.max(target, this.trailLengthLimit - step);
-		} else {
-			this.trailLengthLimit = Math.min(target, this.trailLengthLimit + step);
+	/**
+	 * Advances `trailLengthLimit`:
+	 * - Feeding Light Moth drains steadily at `trailDrainRate` (8 u/s -> 10s for 100u -> 20u).
+	 * - Clamped Hunter caps down to `trailCap` (20u).
+	 * - Actively following Seeker grows trail up toward 100u as you drive (when no moth is feeding).
+	 * - When a Seeker breaks away, `trailLengthLimit` stays intact and does NOT shrink.
+	 */
+	public advanceTrailLengthLimit(deltaDist: number, dt = 0.0): void {
+		if (this.trailDrainRate > 0.0) {
+			if (dt > 0.0) {
+				const next = this.trailLengthLimit - this.trailDrainRate * dt;
+				this.trailLengthLimit = next <= FLOOR_TRAIL_LENGTH + 1e-4 ? FLOOR_TRAIL_LENGTH : next;
+			}
+			return;
+		}
+		if (this.trailLengthLimit > this.trailCap) {
+			const step = Math.max(
+				Math.max(0.0, deltaDist) * TRAIL_LENGTH_TRANSITION_RATE,
+				Math.max(0.0, dt) * TRAIL_SHRINK_MIN_RATE_PER_SEC
+			);
+			if (step > 0.0) {
+				this.trailLengthLimit = Math.max(this.trailCap, this.trailLengthLimit - step);
+			}
+			return;
+		}
+		if (this.seekerBoost && deltaDist > 0.0) {
+			const ceiling = Math.min(MAX_TRAIL_LENGTH, this.trailCap);
+			if (this.trailLengthLimit < ceiling) {
+				this.trailLengthLimit = Math.min(ceiling, this.trailLengthLimit + deltaDist * TRAIL_LENGTH_TRANSITION_RATE);
+			}
 		}
 	}
 
 	/**
-	 * Evicts and unclaims oldest trail segments strictly older than `trailLengthLimit` (50..100 units)
-	 * behind `currentOdometer` so each vehicle's solid arena trail smoothly matches its dynamic limit.
+	 * Evicts and unclaims oldest trail segments strictly older than `trailLengthLimit`
+	 * behind `currentOdometer`, archiving them into `evictedTrail` (up to MAX_TRAIL_LENGTH)
+	 * so a befriended Seeker can regrow the trail from recent driven history.
 	 */
 	public trimTrailTail(arena: GridArena, currentOdometer = this.odometer): void {
 		const tailCutoff = currentOdometer - this.trailLengthLimit + 1e-4;
@@ -2168,16 +2205,99 @@ export class GridVehicleState {
 				old.toGZ,
 				old.toAirborne
 			);
+			this.evictedTrail.push(old);
 			drop++;
 		}
 		if (drop > 0) {
 			this.activeTrail.splice(0, drop);
 		}
+		const historyFloor = currentOdometer - (MAX_TRAIL_LENGTH + GRID_SPACING * 2);
+		let dropHist = 0;
+		while (dropHist < this.evictedTrail.length && this.evictedTrail[dropHist].startDist < historyFloor) {
+			dropHist++;
+		}
+		if (dropHist > 0) {
+			this.evictedTrail.splice(0, dropHist);
+		}
+	}
+
+	/**
+	 * Extends `trailLengthLimit` upward toward `targetLimit` while stopped (during the Seeker
+	 * befriending cinematic) by re-claiming recently evicted segments from `evictedTrail` back into
+	 * the arena wherever cells are still clear of other vehicles and obstacles.
+	 */
+	public regrowTrailFromHistory(arena: GridArena, targetLimit: number): void {
+		const clamped = Math.max(this.trailLengthLimit, Math.min(MAX_TRAIL_LENGTH, targetLimit));
+		this.trailLengthLimit = clamped;
+		const tailCutoff = this.odometer - this.trailLengthLimit + 1e-4;
+
+		while (
+			this.evictedTrail.length > 0 &&
+			this.evictedTrail[this.evictedTrail.length - 1].startDist > tailCutoff
+		) {
+			const seg = this.evictedTrail.pop()!;
+			if (
+				!arena.inBounds(seg.fromGX, seg.fromGZ) ||
+				!arena.inBounds(seg.toGX, seg.toGZ) ||
+				arena.isPerimeter(seg.fromGX, seg.fromGZ) ||
+				arena.isPerimeter(seg.toGX, seg.toGZ) ||
+				isGridInReactorNoTrailZone(seg.fromGX, seg.fromGZ) ||
+				isGridInReactorNoTrailZone(seg.toGX, seg.toGZ)
+			) {
+				continue;
+			}
+			const fromOwner = seg.fromAirborne
+				? arena.getAirVehicleId(seg.fromGX, seg.fromGZ)
+				: arena.getGroundVehicleId(seg.fromGX, seg.fromGZ);
+			const toOwner = seg.toAirborne
+				? arena.getAirVehicleId(seg.toGX, seg.toGZ)
+				: arena.getGroundVehicleId(seg.toGX, seg.toGZ);
+			if ((fromOwner !== 0 && fromOwner !== this.vehicleId) || (toOwner !== 0 && toOwner !== this.vehicleId)) {
+				continue;
+			}
+			if (
+				arena.hasTallObstacle(seg.fromGX, seg.fromGZ) ||
+				arena.hasPowerTower(seg.fromGX, seg.fromGZ) ||
+				arena.hasTallObstacle(seg.toGX, seg.toGZ) ||
+				arena.hasPowerTower(seg.toGX, seg.toGZ)
+			) {
+				continue;
+			}
+			if (
+				seg.fromAirborne !== seg.toAirborne &&
+				arena.evaluateRampCollision(
+					seg.fromGX,
+					seg.fromGZ,
+					seg.fromAirborne,
+					seg.toGX,
+					seg.toGZ,
+					seg.toAirborne
+				) !== 0
+			) {
+				continue;
+			}
+			if (seg.fromAirborne) {
+				arena.setAirVehicleId(seg.fromGX, seg.fromGZ, this.vehicleId);
+			} else if (fromOwner === 0) {
+				arena.setGroundVehicleId(seg.fromGX, seg.fromGZ, this.vehicleId);
+			}
+			if (seg.toAirborne) {
+				arena.setAirVehicleId(seg.toGX, seg.toGZ, this.vehicleId);
+			} else if (toOwner === 0) {
+				arena.setGroundVehicleId(seg.toGX, seg.toGZ, this.vehicleId);
+			}
+			if (seg.fromAirborne !== seg.toAirborne) {
+				arena.setSegmentRamp(seg.fromGX, seg.fromGZ, seg.fromAirborne, seg.toGX, seg.toGZ, seg.toAirborne);
+			} else {
+				arena.setSegmentLevelEdge(seg.fromGX, seg.fromGZ, seg.toGX, seg.toGZ, seg.fromAirborne);
+			}
+			this.activeTrail.unshift(seg);
+		}
 	}
 
 	/**
 	 * Unclaims a segment during rewind ONLY if it is still active at the head of `activeTrail`
-	 * (segments already evicted by the 60-unit tail limit are ignored so another vehicle's newer
+	 * (segments already evicted by the tail limit are ignored so another vehicle's newer
 	 * claim on that cell/edge is never corrupted).
 	 */
 	public unclaimActiveSegment(
@@ -2190,7 +2310,10 @@ export class GridVehicleState {
 		toAirborne: boolean
 	): boolean {
 		const len = this.activeTrail.length;
-		if (len === 0) return false;
+		if (len === 0) {
+			this.evictedTrail.length = 0;
+			return false;
+		}
 		const head = this.activeTrail[len - 1];
 		if (
 			head.fromGX === fromGX &&
@@ -2202,6 +2325,9 @@ export class GridVehicleState {
 		) {
 			this.activeTrail.pop();
 			arena.unclaimSegment(this.vehicleId, fromGX, fromGZ, fromAirborne, toGX, toGZ, toAirborne);
+			if (this.activeTrail.length === 0) {
+				this.evictedTrail.length = 0;
+			}
 			return true;
 		}
 		return false;
@@ -3044,6 +3170,13 @@ export class GridVehicleState {
 
 		this.speed = this.computeSteppedSpeed(frameTime);
 		let remainingDist = this.speed * frameTime;
+		if (remainingDist <= 0.0) {
+			if (this.trailDrainRate > 0.0 || this.trailLengthLimit > this.trailCap) {
+				this.advanceTrailLengthLimit(0.0, frameTime);
+				this.trimTrailTail(arena, this.odometer);
+			}
+			return events;
+		}
 
 		while (remainingDist > 0.0 && !this.collided) {
 			// When starting to leave intersection (gx, gz), evaluate collision with the
@@ -3099,7 +3232,7 @@ export class GridVehicleState {
 				// Advance to the exact next grid intersection
 				remainingDist -= distToNext;
 				this.odometer += distToNext;
-				this.advanceTrailLengthLimit(distToNext);
+				this.advanceTrailLengthLimit(distToNext, this.speed > 1e-4 ? distToNext / this.speed : 0.0);
 				const arriveDX = dirDeltaX(this.cardinalDir);
 				const arriveDZ = dirDeltaZ(this.cardinalDir);
 				this.gx += arriveDX;
@@ -3688,6 +3821,9 @@ export class GridVehicleState {
 					remainingDist = remainingTime * this.speed;
 				}
 
+				// Sample overhead air-trail BEFORE claiming/trimming the outgoing segment so tight 1-cell U-turns under a 20u arc register cleanly.
+				const underAirVehicleId = !this.airborne ? arena.getAirVehicleId(this.gx, this.gz) : 0;
+
 				// Now that any turn/strafe/jump at (this.gx, this.gz) has been applied, check collision
 				// and claim the next approached intersection (gx + dx, gz + dz) for leaving (this.gx, this.gz).
 				const nextReason = this.claimCurrentSegment(arena, claimedOut);
@@ -3710,7 +3846,8 @@ export class GridVehicleState {
 						cpuJumped: this.cpuJumped,
 						collided: true,
 						wrapped: wrappedHere,
-						collisionReason: nextReason
+						collisionReason: nextReason,
+						underAirVehicleId
 					});
 					break;
 				}
@@ -3733,12 +3870,16 @@ export class GridVehicleState {
 					cpuJumped: this.cpuJumped,
 					collided: false,
 					wrapped: wrappedHere,
-					collisionReason: 'None'
+					collisionReason: 'None',
+					underAirVehicleId
 				});
 			} else {
 				this.segmentProgress += remainingDist / arena.spacing;
 				this.odometer += remainingDist;
-				this.advanceTrailLengthLimit(remainingDist);
+				this.advanceTrailLengthLimit(remainingDist, this.speed > 1e-4 ? remainingDist / this.speed : 0.0);
+				if (this.trailDrainRate > 0.0 || this.trailLengthLimit > this.trailCap) {
+					this.trimTrailTail(arena, this.odometer);
+				}
 				remainingDist = 0.0;
 			}
 		}

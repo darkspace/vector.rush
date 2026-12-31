@@ -20,15 +20,15 @@ import {
 	type CreatureEvent,
 	type CreatureKind,
 	type CreatureState,
-	HUNTER_CLAMP_SEC,
 	HUNTER_CLAMP_SPEED_SCALE,
-	HUNTER_CLAMP_TRAIL_LENGTH,
 	type HunterState,
+	JELLY_FROZEN_SEC,
 	JELLY_HIGH_Y,
 	JELLY_LOW_Y,
 	JELLY_POP_MAX_Y,
 	type JellyState,
-	MOTH_TRAIL_BITE,
+	MOTH_EAT_FULL_DURATION_SEC,
+	MOTH_EAT_RATE_PER_SEC,
 	type MothState,
 	ROUND_CREATURES,
 	STRIDER_COLLAPSE_SEC,
@@ -268,22 +268,45 @@ function testCentipede(): void {
 	const whole = { cells: cells.slice(), tailGX: 130, tailGZ: 135, stepElapsedSec: 1, frozenSec: 0 };
 	const c = s.only<CentipedeState>('centipede', whole);
 
-	assert.equal(s.crashesWhenDriving(p, 134, 131, CARDINAL_DIR.DOWN), true, 'Its body must be solid');
+	// Head, front, and tail ends must remain solid
+	assert.equal(s.crashesWhenDriving(p, 142, 135, CARDINAL_DIR.LEFT), true, 'Its head must be solid');
+	assert.deepEqual(s.reasons, []);
+	s.run(4);
+	s.only<CentipedeState>('centipede', whole);
+	assert.equal(s.crashesWhenDriving(p, 137, 131, CARDINAL_DIR.DOWN), true, 'Its front end must be solid');
+	assert.deepEqual(s.reasons, []);
+	s.run(4);
+	s.only<CentipedeState>('centipede', whole);
+	assert.equal(s.crashesWhenDriving(p, 131, 131, CARDINAL_DIR.DOWN), true, 'Its tail end must be solid');
+	assert.deepEqual(s.reasons, []);
 	s.run(4);
 	s.only<CentipedeState>('centipede', whole);
 
-	// Jumping over the middle cuts it in two
+	// Jumping over the middle must be safe and must NOT cut it
 	s.start(p, 134, 130, CARDINAL_DIR.DOWN);
 	s.drive(p, [[134, 133, true], [134, 139]]);
+	assert.equal(p.state, VEHICLE_STATE.DRIVING, 'Jumping over it must be safe');
+	assert.deepEqual(s.reasons, [], 'Jumping over it must not cut it');
+	assert.equal(s.session.creatures.length, 1);
+
+	// Driving straight into the side of the middle cuts it cleanly in two
+	s.only<CentipedeState>('centipede', whole);
+	s.start(p, 134, 130, CARDINAL_DIR.DOWN);
+	s.drive(p, [[134, 139]]);
+	assert.equal(p.state, VEHICLE_STATE.DRIVING, 'Driving into its weak side must be safe');
 	assert.deepEqual(s.reasons, ['cut']);
 	assert.equal(s.session.creatures.length, 2);
 	const [front, rear] = s.session.creatures as CentipedeState[];
 	assert.equal(front, c);
 	assert.deepEqual([front.part, rear.part], ['front', 'rear']);
-	assert.equal(front.cells.length + rear.cells.length, (CENTIPEDE_CELLS - 1) * 2, 'Only the cell under the jump may go');
+	assert.equal(front.cells.length + rear.cells.length, (CENTIPEDE_CELLS - 1) * 2, 'Only the cut cell may go');
 	assert.ok(Math.min(front.cells.length, rear.cells.length) >= CENTIPEDE_MIN_HALF_CELLS * 2);
 	assert.deepEqual(cellsOf(front), [[138, 135], [137, 135], [136, 135], [135, 135]]);
 	assert.deepEqual([s.entry(front.id).spires.length, s.entry(rear.id).spires.length], [1, 1], 'Each half must hold one of its spires');
+
+	// Cut halves are solid again
+	assert.equal(s.crashesWhenDriving(p, 136, 131, CARDINAL_DIR.DOWN), true, 'A cut half must be solid');
+	s.run(4, () => s.freeze());
 
 	// A loop around the front half freezes it. That takes the longer trail of a Seeker.
 	const seeker = s.session.seekers[0];
@@ -293,6 +316,7 @@ function testCentipede(): void {
 	const goAround = (): void => {
 		s.session.arena.clearAllTrails();
 		s.start(p, 132, 134, CARDINAL_DIR.RIGHT);
+		p.gridState.trailLengthLimit = MAX_TRAIL_LENGTH;
 		const seen = s.events.length;
 		s.drive(p, loop, () => s.events.length > seen);
 	};
@@ -330,7 +354,7 @@ function testCentipede(): void {
 	collectSpire(s, p);
 	assert.ok(!s.session.creatures.includes(front), 'A beaten half must disappear');
 	s.session.dispose();
-	console.log('[PASS] Centipede: solid, cut by a jump, a loop freezes a half, only a second new loop beats it, thaws, 1 spire per half.');
+	console.log('[PASS] Centipede: ends solid, jumpable without cutting, cut by driving into its side, halves solid, looped twice, thaws, 1 spire per half.');
 }
 
 function testMoth(): void {
@@ -339,46 +363,96 @@ function testMoth(): void {
 	const col = POWER_COLLECTORS[1];
 	const colGX = worldToGrid(col.worldX);
 	const colGZ = worldToGrid(col.worldZ);
+
+	// 1. Moths must ignore default-length (20u) trails
+	const m0 = s.only<MothState>('moth', { ...still(135, 118), ownerId: 0 });
+	s.start(p, 129, 118, CARDINAL_DIR.RIGHT);
+	s.run(2.0);
+	assert.equal(m0.ownerId, 0, 'Moths must NOT attach to or eat default 20u trails');
+	assert.deepEqual(s.reasons, []);
+
+	// 2. On a fully grown 100u trail, a moth attaches, takes 10s (8u/s) to eat it down to 20u, and then breaks away
 	const m = s.only<MothState>('moth', { ...still(135, 118), ownerId: 0 });
 	s.start(p, 129, 118, CARDINAL_DIR.RIGHT);
-	s.run(1.5);
-	assert.equal(m.ownerId, p.playerId, 'It must come for the end of a trail nearby');
-	s.run(2.5);
+	p.gridState.trailLengthLimit = MAX_TRAIL_LENGTH;
+	// Drive > 20u so tail length exceeds default 20u while tail stays within MOTH_NOTICE_RADIUS (45u)
+	for (let t = 0; t < 120 && m.ownerId === 0; t++) s.run(TICK_DT);
+	assert.equal(m.ownerId, p.playerId, 'It must come for the end of a >20u trail nearby');
 	assert.deepEqual(s.reasons, ['feed']);
-	assert.equal(p.gridState.trailLengthLimit, FLOOR_TRAIL_LENGTH - MOTH_TRAIL_BITE, 'It must eat into the trail');
+	// Wait until moth reaches the tail and begins feeding
+	for (let t = 0; t < 120 && !s.entry(m.id).feeding; t++) s.run(TICK_DT);
+	assert.equal(s.entry(m.id).feeding, true);
+	// Keep driving around an open rectangle inside the SE inner quadrant while verifying the exact 10s eat (100u -> 20u at 8u/s)
+	const limitAtFeedStart = p.gridState.trailLengthLimit;
+	let eatTicks = 0;
+	const box: Waypoint[] = [[148, 118], [148, 142], [125, 142], [125, 118], [148, 118]];
+	s.drive(p, box, () => {
+		eatTicks++;
+		return eatTicks >= Math.round((MOTH_EAT_FULL_DURATION_SEC * 0.5) / TICK_DT);
+	});
+	assert.equal(m.ownerId, p.playerId, 'Moth must still be feeding halfway through the 10s eat');
+	assert.ok(
+		Math.abs(limitAtFeedStart - p.gridState.trailLengthLimit - MOTH_EAT_RATE_PER_SEC * 5.0) < 2.0,
+		`After 5s of feeding, expected ~40u eaten, got ${(limitAtFeedStart - p.gridState.trailLengthLimit).toFixed(2)}`
+	);
 	const tail = p.gridState.activeTrail[0];
-	assert.ok(Math.hypot(m.fromX - gridToWorld(tail.fromGX), m.fromZ - gridToWorld(tail.fromGZ)) < 8, 'It must stay at the end of the trail');
+	assert.ok(Math.hypot(m.fromX - gridToWorld(tail.fromGX), m.fromZ - gridToWorld(tail.fromGZ)) < 10, 'It must stay at the end of the trail');
+	// Continue driving the remaining 5s (+ small margin): trail reaches 20u and the moth breaks away
+	let moreTicks = 0;
+	const remTicks = Math.round((MOTH_EAT_FULL_DURATION_SEC * 0.5 + 0.4) / TICK_DT);
+	s.drive(p, [[148, 142], [125, 142], [125, 118], [148, 118], [148, 142]], () => {
+		moreTicks++;
+		return moreTicks >= remTicks;
+	});
+	assert.equal(p.gridState.trailLengthLimit, FLOOR_TRAIL_LENGTH, 'Moth must eat trail down to 20u');
+	assert.equal(m.ownerId, 0, 'Moth must break away once trail is eaten down to 20u');
+	assert.deepEqual(s.reasons, ['feed', 'leave']);
 
-	// Leading the end of the trail past the Power Collector gets rid of it
-	s.start(p, colGX + 16, colGZ + 3, CARDINAL_DIR.LEFT);
-	s.drive(p, [[colGX + 3, colGZ + 3], [colGX + 3, colGZ + 6]]);
-	assert.deepEqual(s.reasons, ['feed'], 'The rider passing it is not enough yet');
-	s.drive(p, [[colGX + 3, colGZ + 14]]);
-	assert.deepEqual(s.reasons, ['feed', 'beaten'], 'The Power Collector must zap it');
-	s.run(1);
-	assert.equal(p.gridState.trailLengthLimit, FLOOR_TRAIL_LENGTH, 'The trail must grow back');
+	// 3. Leading an attached moth past the Power Collector before 10s zaps it (and with Seeker following, trail regrows)
+	const mZap = s.only<MothState>('moth', { ...still(colGX + 18, colGZ + 3), ownerId: 0 });
+	s.session.seekers[0].ownerId = p.playerId;
+	s.start(p, colGX + 22, colGZ + 3, CARDINAL_DIR.LEFT);
+	p.gridState.trailLengthLimit = MAX_TRAIL_LENGTH;
+	s.drive(p, [[colGX + 3, colGZ + 3], [colGX + 3, colGZ + 26]], () => mZap.beatenSec >= 0);
+	assert.deepEqual(s.reasons, ['feed', 'beaten'], 'The Power Collector must zap it before it finishes eating');
 	collectSpire(s, p);
 
-	// It loses interest when its rider crashes
+	// 4. Max 1 moth per rider trail at a time, and it leaves when its rider crashes
 	const s2 = new Stage(1, 1);
 	const [q] = s2.riders;
-	const m2 = s2.only<MothState>('moth', { ...still(135, 118), ownerId: 0 });
+	const mothEntries = (s2.field.entries as any[]).filter((e) => e.state.kind === 'moth').slice(0, 2);
+	assert.equal(mothEntries.length, 2, 'Round 2 must have at least two moths to test the per-rider cap');
+	s2.field.entries.splice(0, s2.field.entries.length, ...mothEntries);
+	for (const e of mothEntries) {
+		Object.assign(e.state, { ageSec: 100, delaySec: 0, ...still(135, 118), ownerId: 0 });
+		Object.assign(e, { waitSec: 0, latched: false, feeding: false });
+	}
+	for (const sk of s2.session.seekers) Object.assign(sk, still(20, 40 + sk.id));
+	s2.session.seekers[0].ownerId = q.playerId;
+	s2.session.arena.clearAllTrails();
+	s2.field.hazardsDirty = true;
+	const [m2, m3] = mothEntries.map((e) => e.state as MothState);
 	s2.start(q, 129, 118, CARDINAL_DIR.RIGHT);
-	s2.run(2);
-	assert.equal(m2.ownerId, q.playerId);
+	q.gridState.trailLengthLimit = MAX_TRAIL_LENGTH;
+	s2.run(3.5);
+	const attached = [m2, m3].filter((moth) => moth.ownerId === q.playerId);
+	const free = [m2, m3].filter((moth) => moth.ownerId === 0);
+	assert.equal(attached.length, 1, 'Only one moth may attach to a rider trail at a time');
+	assert.equal(free.length, 1, 'The second moth must remain free while one is already feeding');
+	assert.ok(q.gridState.trailLengthLimit < MAX_TRAIL_LENGTH - 10, 'Feeding moth must actively drain the 100u trail even while Seeker follows');
 	s2.session.arena.setGroundVehicleId(q.gridState.gx + 2, 118, 9);
 	s2.run(1);
 	assert.equal(q.state, VEHICLE_STATE.DEREZ);
-	assert.equal(m2.ownerId, 0, 'It must leave a rider who crashed');
+	assert.equal(attached[0].ownerId, 0, 'It must leave a rider who crashed');
 	s.session.dispose();
 	s2.session.dispose();
-	console.log('[PASS] Light Moth: feeds on a trail end (-15u), zapped when led past the Power Collector, leaves on a crash.');
+	console.log('[PASS] Light Moth: ignores 20u default trails, max 1 per trail, eats 100u->20u in 10s then breaks away, zapped at Power Collector, leaves on crash.');
 }
 
 function testHunter(): void {
 	const s = new Stage(2, 2);
 	const [p, other] = s.riders;
-	const patrol = { ...still(70, 132), mode: 'patrol' as const, targetId: 0, clampSec: 0 };
+	const patrol = { ...still(70, 132), mode: 'patrol' as const, targetId: 0 };
 	const h = s.only<HunterState>('hunter', patrol);
 	const catchRider = (): void => {
 		s.start(p, 56, 132, CARDINAL_DIR.RIGHT);
@@ -387,32 +461,60 @@ function testHunter(): void {
 		assert.equal(h.targetId, p.playerId);
 	};
 
-	// It holds a rider back without ever crashing them, and lets go after a while
+	// It slows the rider down, does NOT shorten a 100u trail, and stays latched indefinitely while driving
 	catchRider();
+	p.gridState.trailLengthLimit = MAX_TRAIL_LENGTH;
 	assert.deepEqual(s.reasons, ['chase', 'clamp']);
 	s.run(1.5);
 	const x0 = p.gridState.getWorldX(s.session.arena);
 	s.run(1);
 	const speed = p.gridState.getWorldX(s.session.arena) - x0;
-	assert.ok(Math.abs(speed - 20 * HUNTER_CLAMP_SPEED_SCALE) < 1.5, `A clamped rider must be slowed to 70%, not ${speed.toFixed(1)}u/s`);
-	assert.equal(p.gridState.trailLengthLimit, HUNTER_CLAMP_TRAIL_LENGTH);
-	s.run(HUNTER_CLAMP_SEC - 2.4);
-	assert.deepEqual(s.reasons, ['chase', 'clamp', 'release'], 'It must let go by itself');
+	assert.ok(Math.abs(speed - 20 * HUNTER_CLAMP_SPEED_SCALE) < 1.5, `A clamped rider must be slowed to 50%, not ${speed.toFixed(1)}u/s`);
+	assert.equal(p.gridState.trailLengthLimit, MAX_TRAIL_LENGTH, 'A clamped Hunter must NOT shorten the rider trail');
+	s.run(8.0);
+	assert.equal(h.mode, 'clamped', 'Hunter must stay latched indefinitely while the rider keeps driving');
+	assert.equal(p.gridState.trailLengthLimit, MAX_TRAIL_LENGTH, 'Trail length must remain intact while latched');
 	assert.equal(p.state, VEHICLE_STATE.DRIVING, 'It must never crash its rider');
-	s.run(1.2);
-	assert.equal(p.gridState.trailLengthLimit, FLOOR_TRAIL_LENGTH, 'The trail must grow back');
+	assert.deepEqual(s.reasons, ['chase', 'clamp'], 'It must not auto-release on a timer');
 
-	// A jump over plain floor does not help, one over any light trail does
+	// Jumping over a ground trail must NOT shake it off anymore
 	s.only<HunterState>('hunter', patrol);
 	catchRider();
-	s.session.handleInput(p.playerId, { turnDir: 0, targetDir: null, jump: true });
-	s.run(1.8);
-	assert.equal(h.mode, 'clamped', 'Jumping over nothing must not shake it off');
 	const wallGX = p.gridState.gx + 4;
 	for (let gz = 129; gz <= 135; gz++) s.session.arena.setGroundVehicleId(wallGX, gz, other.playerId);
-	s.drive(p, [[wallGX - 2, 132, true]], () => h.beatenSec >= 0);
+	s.drive(p, [[wallGX - 2, 132, true], [wallGX + 4, 132]]);
+	assert.equal(h.mode, 'clamped', 'Jumping over a ground trail must not shake it off');
+	assert.deepEqual(s.reasons, ['chase', 'clamp']);
+
+	// Driving under a partial airborne trail arc (even a single remaining ramp cell) defeats it
+	s.session.arena.clearAllTrails();
+	s.only<HunterState>('hunter', patrol);
+	catchRider();
+	const arcGX = p.gridState.gx + 4;
+	s.session.arena.setAirVehicleId(arcGX, 132, other.playerId);
+	s.session.arena.setGroundVehicleId(arcGX, 133, other.playerId);
+	s.session.arena.setSegmentRamp(arcGX, 132, true, arcGX, 133, false);
+	s.drive(p, [[arcGX + 2, 132]], () => h.beatenSec >= 0);
 	assert.deepEqual(s.reasons, ['chase', 'clamp', 'beaten']);
 	collectSpire(s, p);
+
+	// A solo rider can jump and U-turn under their own (partially trimmed) trail arc to beat it
+	const sSelf = new Stage(2, 1);
+	const [solo] = sSelf.riders;
+	const hSelf = sSelf.only<HunterState>('hunter', patrol);
+	sSelf.start(solo, 56, 132, CARDINAL_DIR.RIGHT);
+	for (let t = 0; t < 3 / TICK_DT && hSelf.mode !== 'clamped'; t++) sSelf.run(TICK_DT);
+	assert.equal(hSelf.mode, 'clamped');
+	const jx = solo.gridState.gx + 2;
+	// Jump right from (jx, 132) -> air at (jx+1..jx+3, 132) -> land at (jx+4, 132), then tight 1-cell U-turn under (jx+3, 132)
+	sSelf.drive(
+		solo,
+		[[jx, 132, true], [jx + 4, 132], [jx + 4, 133], [jx + 3, 133], [jx + 3, 131]],
+		() => hSelf.beatenSec >= 0
+	);
+	assert.deepEqual(sSelf.reasons, ['chase', 'clamp', 'beaten'], 'Driving under own partial jump arc must beat the Hunter');
+	collectSpire(sSelf, solo);
+	sSelf.session.dispose();
 
 	// Someone with a Seeker loses only that at first
 	const s2 = new Stage(2, 1);
@@ -426,13 +528,13 @@ function testHunter(): void {
 	assert.equal(s2.session.seekers[0].ownerId, 0, 'The Seeker must have fled');
 	s.session.dispose();
 	s2.session.dispose();
-	console.log('[PASS] Hunter: chases, scares off the Seeker first, clamps on (70% speed, 35u trail), lets go, shaken off by jumping a trail.');
+	console.log('[PASS] Hunter: chases, scares off the Seeker first, stays latched slowing to 50% without shortening trail, beaten by driving under a full or partial trail arc.');
 }
 
 function testJellyfish(): void {
 	const s = new Stage(2, 1);
 	const [p] = s.riders;
-	const j = s.only<JellyState>('jelly', still(75, 132));
+	const j = s.only<JellyState>('jelly', { ...still(75, 132), frozenSec: 0 });
 	let low = 0;
 	let minY = Infinity;
 	let maxY = -Infinity;
@@ -467,11 +569,41 @@ function testJellyfish(): void {
 		for (let age = 100; ; age += 0.05) if ([0.6, 1.0, 1.4].every((t) => getJellyHeight({ ...j, ageSec: age + t }) <= JELLY_POP_MAX_Y)) return age;
 	})();
 	visit(lowAge, true);
-	assert.deepEqual(s.reasons, ['beaten'], 'Jumping through a low one must pop it');
+	assert.deepEqual(s.reasons, ['freeze'], 'Jumping through a low jellyfish must freeze it');
+	assert.ok(j.frozenSec > JELLY_FROZEN_SEC - 2.0 && j.beatenSec < 0, 'Jumping must freeze, not immediately defeat it');
+	assert.equal(p.state, VEHICLE_STATE.DRIVING);
+
+	// If not looped in time, it thaws back out
+	s.run(JELLY_FROZEN_SEC + 0.5, () => s.freeze());
+	assert.equal(j.frozenSec, 0, 'A frozen jellyfish must thaw after JELLY_FROZEN_SEC');
+	assert.deepEqual(s.reasons, ['freeze', 'thaw']);
+
+	// Freeze it again, then loop around it for the final blow
+	const j2 = s.only<JellyState>('jelly', { ...still(75, 132), frozenSec: 0 });
+	visit(lowAge, true);
+	assert.deepEqual(s.reasons, ['freeze']);
+	assert.ok(j2.frozenSec > 0 && j2.beatenSec < 0);
+	const fx = worldToGrid(j2.fromX);
+	const fz = worldToGrid(j2.fromZ);
+	s.session.arena.clearAllTrails();
+	s.start(p, fx - 4, fz - 1, CARDINAL_DIR.RIGHT);
+	p.gridState.trailLengthLimit = MAX_TRAIL_LENGTH;
+	s.drive(
+		p,
+		[
+			[fx + 1, fz - 1],
+			[fx + 1, fz + 1],
+			[fx - 1, fz + 1],
+			[fx - 1, fz, true],
+			[fx - 1, fz - 4]
+		],
+		() => j2.beatenSec >= 0
+	);
+	assert.deepEqual(s.reasons, ['freeze', 'beaten'], 'Looping the frozen jellyfish must deliver the final blow');
 	assert.equal(p.state, VEHICLE_STATE.DRIVING);
 	collectSpire(s, p);
 	s.session.dispose();
-	console.log('[PASS] Jellyfish: bobs, harmless, popped only by a jump while it hangs low.');
+	console.log('[PASS] Jellyfish: bobs, harmless, frozen by jumping through while low, thaws, defeated by looping while frozen.');
 }
 
 function testStrider(): void {
@@ -485,6 +617,8 @@ function testStrider(): void {
 	assert.equal(s.crashesWhenDriving(p, 82, 70, CARDINAL_DIR.UP), true);
 	assert.equal(s.crashesWhenDriving(p, 80, 70, CARDINAL_DIR.UP), false, 'There must be room to drive between its legs');
 
+	// Locking a 40u loop around each Strider foot requires a befriended Seeker's 100u trail
+	s.session.seekers[0].ownerId = p.playerId;
 	for (let i = 0; i < feet.length; i++) {
 		const { gx, gz } = feet[i];
 		const east = gx > 80;
@@ -492,16 +626,17 @@ function testStrider(): void {
 		const x1 = gx + 1;
 		s.session.arena.clearAllTrails();
 		s.events.length = 0;
-		// A normal 50u trail has to do for the 40u around a foot
 		const top = gz - 1;
 		if (east) {
 			s.start(p, x1 + 3, top, CARDINAL_DIR.LEFT);
+			p.gridState.trailLengthLimit = MAX_TRAIL_LENGTH;
 			s.drive(p, [[x0, top], [x0, gz + 1], [x1, gz + 1], [x1, gz, true], [x1, gz - 4]], () => c.feet[i].phase === 'locked');
 		} else {
 			s.start(p, x0 - 3, top, CARDINAL_DIR.RIGHT);
+			p.gridState.trailLengthLimit = MAX_TRAIL_LENGTH;
 			s.drive(p, [[x1, top], [x1, gz + 1], [x0, gz + 1], [x0, gz, true], [x0, gz - 4]], () => c.feet[i].phase === 'locked');
 		}
-		assert.equal(p.gridState.trailLengthLimit, FLOOR_TRAIL_LENGTH);
+		assert.equal(p.gridState.trailLengthLimit, MAX_TRAIL_LENGTH);
 		assert.deepEqual(s.events.map((e) => [e.reason, e.foot]), i < 3 ? [['lock', i]] : [['lock', i], ['beaten', undefined]]);
 		if (i === 0) {
 			// The other legs keep stepping, this one does not
@@ -555,7 +690,55 @@ function testCrab(): void {
 	assert.equal(p.state, VEHICLE_STATE.DRIVING, 'Hitting its back must be safe');
 	collectSpire(s, p);
 	s.session.dispose();
-	console.log('[PASS] Shield Crab: turns its shield to the rider, solid in front, jumpable, beaten from behind.');
+
+	// A befriended Seeker hovers in one spot in front of a crab so it faces the Seeker instead of the rider
+	const sd = new Stage(3, 1);
+	const [pd] = sd.riders;
+	const cd = sd.only<CrabState>('crab', { ...at, facing: 0 });
+	const seeker = sd.session.seekers[0];
+	seeker.ownerId = pd.playerId;
+
+	// Approach from the side (within 5 squares); Seeker parks in front of the crab (+Z since facing = 0) and keeps trail length intact
+	sd.start(pd, 84, 65, CARDINAL_DIR.UP);
+	pd.gridState.trailLengthLimit = MAX_TRAIL_LENGTH;
+	sd.run(0.5);
+	assert.equal(seeker.distractCreatureId, cd.id, 'Befriended Seeker must move to distract nearby crab');
+	assert.equal(pd.gridState.trailLengthLimit, MAX_TRAIL_LENGTH, 'Trail length must NOT shrink when the Seeker breaks away to distract a crab');
+	assert.ok(seeker.distractX !== undefined && seeker.distractZ !== undefined);
+	assert.ok(seeker.distractZ! > gridToWorld(cd.gz) + 5, 'Seeker must hover in front of the crab');
+	const [spotX, spotZ] = [seeker.distractX!, seeker.distractZ!];
+	const [crabGX, crabGZ] = [cd.gx, cd.gz];
+	assert.equal(cd.targetId, 0, 'Distracted crab must stop targeting the rider');
+	assert.equal(cd.baitX, spotX);
+	assert.equal(cd.baitZ, spotZ);
+
+	// Drive around to the crab's back (-Z) within the 6-square recall radius: Seeker stays in one spot and crab keeps facing the Seeker
+	sd.drive(pd, [[84, 61], [crabGX, 61]]);
+	assert.equal(seeker.distractX, spotX, 'Seeker must stay in one fixed spot');
+	assert.equal(seeker.distractZ, spotZ, 'Seeker must stay in one fixed spot');
+	assert.ok(Math.abs(angleDelta(cd.facing, 0)) < 0.25, 'Crab must stay facing the Seeker instead of turning to the rider');
+	assert.deepEqual([cd.gx, cd.gz], [crabGX, crabGZ], 'Distracted crab must hold its ground');
+
+	// Driving far away recalls the Seeker and frees the crab to track again
+	pd.parkAt(sd.session.arena, gridToWorld(20), gridToWorld(20), CARDINAL_DIR.RIGHT);
+	sd.run(0.2);
+	assert.equal(seeker.distractCreatureId, undefined, 'Seeker must return when rider moves far away');
+	assert.equal(seeker.ownerId, pd.playerId, 'Rider must keep their Seeker after recall');
+	assert.equal(cd.baitX, undefined);
+
+	// Come back near the crab (within 5 squares): Seeker distracts again, letting the rider drive straight into its back
+	sd.start(pd, crabGX, crabGZ - 4, CARDINAL_DIR.DOWN);
+	sd.run(0.2);
+	assert.equal(seeker.distractCreatureId, cd.id);
+	sd.drive(pd, [[cd.gx, cd.gz + 3]], () => cd.beatenSec >= 0);
+	assert.deepEqual(sd.reasons, ['beaten']);
+	assert.equal(pd.state, VEHICLE_STATE.DRIVING, 'Driving into the distracted crab from behind must be safe');
+	sd.run(0.1);
+	assert.equal(seeker.distractCreatureId, undefined, 'Seeker must return once the crab is beaten');
+	assert.equal(seeker.ownerId, pd.playerId, 'Rider must keep their Seeker after beating the crab');
+	collectSpire(sd, pd);
+	sd.session.dispose();
+	console.log('[PASS] Shield Crab: turns its shield to the rider, solid in front, jumpable, beaten from behind, distracted by befriended Seeker.');
 }
 
 function testRidersComeAndGo(): void {
@@ -574,7 +757,8 @@ function testRidersComeAndGo(): void {
 		const where = kind === 'crab' ? { gx: gx + 8, gz, fromGX: gx + 8, fromGZ: gz } : still(gx + 6, gz);
 		const c = s.only(kind as any, where as any);
 		s.start(p, gx, gz, CARDINAL_DIR.RIGHT);
-		s.run(0.9);
+		if (kind === 'moth') p.gridState.trailLengthLimit = MAX_TRAIL_LENGTH;
+		s.run(kind === 'moth' ? 1.4 : 0.9);
 		assert.ok(holds[kind](c, p), `The ${kind} must be after P1`);
 		s.session.removePlayer(p.playerId);
 		s.run(0.2);
@@ -639,7 +823,7 @@ function testCpuRidersMakeWay(): void {
 		};
 		const isDown = (): boolean => (creature ? isCreatureDown(creature) : worm.state === 'active');
 		const isTouched = (): boolean =>
-			creature ? s.events.some((e) => e.creatureId === creature.id && ['cut', 'lock', 'beaten'].includes(e.reason)) : isDown() !== true;
+			creature ? s.events.some((e) => e.creatureId === creature.id && ['cut', 'freeze', 'lock', 'beaten'].includes(e.reason)) : isDown() !== true;
 		const stayClose = (): void => {
 			const box = getBox();
 			const d = distToBox(player.gridState.gx, player.gridState.gz, box);

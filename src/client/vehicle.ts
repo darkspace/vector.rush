@@ -24,6 +24,7 @@ import { createPrototypeBike } from './prototypeBike.js';
 import { createInterceptorCar } from './interceptorCar.js';
 import { createHyperDrone } from './hyperDrone.js';
 import { createHoloCycle } from './holoCycle.js';
+import { createRoverTank } from './roverTank.js';
 import { createSpectrumOrb } from './spectrumOrb.js';
 import type { VehicleVisualInstance } from './vehicleVisual.js';
 import { soundFX } from './soundFX.js';
@@ -37,9 +38,11 @@ import {
 	JUMP_LANDING_INTERVAL,
 	JUMP_PEAK_HEIGHT,
 	MAX_TRAIL_LENGTH,
-	SPEEDPAD_TRAIL_LENGTH,
+	MIN_TRAIL_LENGTH,
 	FLOOR_TRAIL_LENGTH,
-	TRAIL_LENGTH_TRANSITION_RATE,
+	SEEKER_CINEMATIC_DURATION_SEC,
+	SEEKER_CINEMATIC_GROW_SEC,
+	SEEKER_CINEMATIC_PULL_OUT_SEC,
 	REACTOR_FORCEFIELD_HALF_SIZE,
 	SPEEDPAD_BOOST_MULTIPLIER,
 	SPEED_TIERS,
@@ -51,7 +54,7 @@ import {
 	getVehicleSpeedTier,
 	jumpArchHeight
 } from '../shared/gridDefs.js';
-import { RESPAWN_COOLDOWN_TIME, TICK_RATE_HZ, VEHICLE_STATE } from '../shared/protocol.js';
+import { RESPAWN_COOLDOWN_TIME, TICK_DT, TICK_RATE_HZ, VEHICLE_STATE } from '../shared/protocol.js';
 
 export { CARDINAL_DIR, GRID_SPACING, JUMP_LANDING_INTERVAL, VEHICLE_STATE };
 
@@ -183,7 +186,7 @@ export class Vehicle {
 	/* Three.js hierarchy */
 	public root: Group = new Group();
 	public wallGroup: Group = new Group();
-	/* Vehicle Type ('PROTOTYPE' | 'INTERCEPTOR' | 'HYPERDRONE' | 'HOLOCYCLE' | 'SPECTRUM' | 'NONE') */
+	/* Vehicle Type ('PROTOTYPE' | 'INTERCEPTOR' | 'HYPERDRONE' | 'HOLOCYCLE' | 'SPECTRUM' | 'ROVER') */
 	private vehicleType = 'PROTOTYPE';
 
 	/* Pluggable vehicle visual models keyed by vehicleType */
@@ -192,6 +195,7 @@ export class Vehicle {
 	/* Decaying kinematic impulses fed to articulating vehicle visuals (e.g., hyperDrone thrusters) */
 	private turnImpulse = 0.0;
 	private strafeImpulse = 0.0;
+	private objectiveWorldYaw: number | null = null;
 	private speedTier: VehicleSpeedTier = DEFAULT_SPEED_TIER;
 
 	/* trail walls (single dynamic batched BufferGeometry + Mesh per vehicle) */
@@ -212,7 +216,14 @@ export class Vehicle {
 	private trailIndexAttr: BufferAttribute;
 	private totalTrailDist = 0.0;
 	private trailTailDist = 0.0;
+	private trailHistoryStartDist = 0.0;
 	private trailLengthLimit = MAX_TRAIL_LENGTH;
+	private seekerCineElapsedSec = -1.0;
+	private seekerCineStartTick = -1.0;
+	private seekerCineStartLimit = FLOOR_TRAIL_LENGTH;
+	private seekerCineStartTailDist = 0.0;
+	private seekerCineTargetTailDist = 0.0;
+	private seekerCineStoppedDist = 0.0;
 	private currentTurnIndex = 0;
 	public trailWalls: TrailWall[] = [];
 
@@ -232,7 +243,6 @@ export class Vehicle {
 	}
 
 	private getActiveVisual(): VehicleVisualInstance | null {
-		if (this.vehicleType === 'NONE') return null;
 		return this.visuals.get(this.vehicleType) ?? this.visuals.get('PROTOTYPE') ?? null;
 	}
 
@@ -267,19 +277,23 @@ export class Vehicle {
 		return cfg.maxSpeed * SPEEDPAD_BOOST_MULTIPLIER;
 	}
 
+	public setObjectiveWorldYaw(yawRad: number | null): void {
+		this.objectiveWorldYaw = typeof yawRad === 'number' && Number.isFinite(yawRad) ? yawRad : null;
+	}
+
 	public updateModelVisibility(): void {
-		const isNone = this.vehicleType === 'NONE' || this.state === VEHICLE_STATE.SPECTATING || this.fadeAlpha <= 0.01;
+		const isHidden = this.state === VEHICLE_STATE.SPECTATING || this.fadeAlpha <= 0.01;
 		const isDriving = this.state === VEHICLE_STATE.DRIVING || this.state === VEHICLE_STATE.REWINDING;
 		const isMat = this.state === VEHICLE_STATE.MATERIALIZING;
 		const isFading = this.fadeAlpha > 0.01 && this.fadeAlpha < 0.999;
-		const active = isNone ? null : this.getActiveVisual();
+		const active = isHidden ? null : this.getActiveVisual();
 
 		for (const visual of this.visuals.values()) {
 			const isSelected = visual === active;
 			visual.solidGroup.visible = isSelected && (isDriving || isMat);
 			visual.wireGroup.visible = isSelected && (isMat || (isDriving && isFading));
 		}
-		if (isNone && this.derezMesh) {
+		if (isHidden && this.derezMesh) {
 			this.derezMesh.visible = false;
 		}
 	}
@@ -486,6 +500,7 @@ export class Vehicle {
 		this.registerVisual('HYPERDRONE', createHyperDrone(this.currentColor));
 		this.registerVisual('HOLOCYCLE', createHoloCycle(this.currentColor));
 		this.registerVisual('SPECTRUM', createSpectrumOrb(this.currentColor));
+		this.registerVisual('ROVER', createRoverTank(this.currentColor));
 		this.updateModelVisibility();
 	}
 
@@ -1016,7 +1031,10 @@ export class Vehicle {
 		this.wallGroup.visible = true;
 		this.totalTrailDist = 0.0;
 		this.trailTailDist = 0.0;
+		this.trailHistoryStartDist = 0.0;
 		this.trailLengthLimit = FLOOR_TRAIL_LENGTH;
+		this.seekerCineElapsedSec = -1.0;
+		this.seekerCineStartTick = -1.0;
 		this.trailUniforms.uTotalTrailDist.value = 0.0;
 		this.currentTurnIndex = 0;
 
@@ -1080,6 +1098,9 @@ export class Vehicle {
 		}
 		this.totalTrailDist = this.displayDist;
 		this.trailTailDist = this.displayDist;
+		this.trailHistoryStartDist = this.displayDist;
+		this.seekerCineElapsedSec = -1.0;
+		this.seekerCineStartTick = -1.0;
 		this.updateTrailUVs();
 	}
 
@@ -1110,6 +1131,9 @@ export class Vehicle {
 		this.clearTrailWalls();
 		this.totalTrailDist = leg0.startDist;
 		this.trailTailDist = Math.max(this.trailTailDist, leg0.startDist);
+		this.trailHistoryStartDist = leg0.startDist;
+		this.seekerCineElapsedSec = -1.0;
+		this.seekerCineStartTick = -1.0;
 		this.currentTurnIndex = 0;
 		this.startNewWall(initialStart, initialStart, dir, leg0.startDist, leg0.startDist, 0);
 		this.updateTrailUVs();
@@ -1246,6 +1270,94 @@ export class Vehicle {
 		this.samplePath(Math.min(this.displayDist, this.trailTailDist), out);
 	}
 
+	/** Odometer distance at the visible trailing end of the light trail. */
+	public getTrailTailDist(): number {
+		return Math.min(this.displayDist, this.trailTailDist);
+	}
+
+	/** World Y height of the vehicle / light trail at `dist` along its path history. */
+	public getHeightAtDist(dist: number): number {
+		return this.heightAt(dist);
+	}
+
+	/** Elapsed seconds in the Seeker trail-lengthening cinematic, or -1 when inactive. */
+	public getSeekerCinematicElapsedSec(): number {
+		return this.seekerCineElapsedSec;
+	}
+
+	/** Current synced light-trail length limit in world units (20u default, up to 100u with a Seeker). */
+	public getTrailLengthLimit(): number {
+		return this.trailLengthLimit;
+	}
+
+	/** Starts the visual trail-history unfurling animation when this vehicle befriends a Seeker. */
+	public startSeekerLengthenCinematic(): void {
+		if (this.state !== VEHICLE_STATE.DRIVING) return;
+		this.seekerCineElapsedSec = 0.0;
+		this.seekerCineStartTick = -1.0;
+		this.seekerCineStartLimit = this.trailLengthLimit;
+		this.seekerCineStartTailDist = Math.min(this.displayDist, this.trailTailDist);
+		this.seekerCineStoppedDist = this.displayDist;
+		const historyMin = Math.max(
+			this.trailHistoryStartDist,
+			this.trailWalls.length > 0 ? this.trailWalls[0].startDist : this.displayDist
+		);
+		this.seekerCineTargetTailDist = Math.min(
+			this.seekerCineStartTailDist,
+			Math.max(historyMin, this.displayDist - MAX_TRAIL_LENGTH)
+		);
+	}
+
+	public cancelSeekerLengthenCinematic(): void {
+		this.seekerCineElapsedSec = -1.0;
+		this.seekerCineStartTick = -1.0;
+	}
+
+	/**
+	 * Samples 3D points along the continuous driven trail history that will be visible once grown
+	 * up to `MAX_TRAIL_LENGTH` (100u), stopping cleanly before any toroidal wrap jump.
+	 */
+	public sampleTrailHistoryPoints(out: Vector3[]): void {
+		out.length = 0;
+		const endDist = this.displayDist;
+		const historyMin = Math.max(
+			this.trailHistoryStartDist,
+			this.trailWalls.length > 0 ? this.trailWalls[0].startDist : endDist
+		);
+		const startDist = Math.max(historyMin, endDist - MAX_TRAIL_LENGTH);
+		const samplePt = { x: 0, z: 0, dirX: 0, dirZ: 1 };
+		const dists: number[] = [endDist];
+		for (let d = endDist - GRID_SPACING; d > startDist + 0.5; d -= GRID_SPACING) {
+			dists.push(d);
+		}
+		for (let i = this.legs.length - 1; i >= 0; i--) {
+			const ld = this.legs[i].startDist;
+			if (ld > startDist + 0.1 && ld < endDist - 0.1) {
+				dists.push(ld);
+			}
+		}
+		if (startDist < endDist - 0.1) {
+			dists.push(startDist);
+		}
+		dists.sort((a, b) => b - a);
+		let prevX = this.position.x;
+		let prevZ = this.position.z;
+		for (let i = 0; i < dists.length; i++) {
+			const d = dists[i];
+			if (i > 0 && Math.abs(d - dists[i - 1]) < 0.25) continue;
+			this.samplePath(d, samplePt);
+			if (out.length > 0 && Math.hypot(samplePt.x - prevX, samplePt.z - prevZ) > 50.0) {
+				break;
+			}
+			out.push(new Vector3(samplePt.x, this.heightAt(d), samplePt.z));
+			prevX = samplePt.x;
+			prevZ = samplePt.z;
+		}
+		if (out.length === 0) {
+			out.push(this.position.clone());
+		}
+	}
+
 	/** Launch distance of the first jump landing past `minLandDist` and launched by `maxLaunchDist` or already begun, or -1. */
 	public findJumpLaunch(minLandDist: number, maxLaunchDist: number): number {
 		const latest = Math.min(maxLaunchDist, this.displayDist);
@@ -1310,6 +1422,7 @@ export class Vehicle {
 			this.displayDist = baseDist;
 			this.totalTrailDist = baseDist;
 			this.trailTailDist = baseDist;
+			this.trailHistoryStartDist = baseDist;
 
 			// Rebuild the authoritative path from the server's trimmed trail segments
 			let cum = baseDist;
@@ -1340,6 +1453,7 @@ export class Vehicle {
 			this.displayDist = dist;
 			this.totalTrailDist = dist;
 			this.trailTailDist = dist;
+			this.trailHistoryStartDist = dist;
 		}
 
 		if (Array.isArray(snap.jumps)) {
@@ -1365,7 +1479,7 @@ export class Vehicle {
 		this.trailLengthLimit = MAX_TRAIL_LENGTH;
 		const snapTrailLimit =
 			typeof snap.trailLengthLimit === 'number'
-				? Math.max(SPEEDPAD_TRAIL_LENGTH, Math.min(MAX_TRAIL_LENGTH, snap.trailLengthLimit))
+				? Math.max(MIN_TRAIL_LENGTH, Math.min(MAX_TRAIL_LENGTH, snap.trailLengthLimit))
 				: this.sampleTrailTargets[0];
 
 		if (snap.state === VEHICLE_STATE.MATERIALIZING) {
@@ -1634,7 +1748,8 @@ export class Vehicle {
 						? VEHICLE_STATE.REWINDING
 						: s0State;
 				out.matFrac = Math.min(1.0, Math.max(s0Frac, s0Frac + (s1Frac - s0Frac) * t));
-				out.trailTarget = this.sampleTrailTargets[i0];
+				out.trailTarget =
+					this.sampleTrailTargets[i0] + (this.sampleTrailTargets[i1] - this.sampleTrailTargets[i0]) * t;
 				return out;
 			}
 		}
@@ -1673,13 +1788,63 @@ export class Vehicle {
 				}
 				this.state = s.state;
 				this.updateModelVisibility();
-				if (s.state === VEHICLE_STATE.DRIVING) {
-					const fwdDelta = s.dist - this.displayDist;
-					if (fwdDelta > 0.0) {
-						this.slewTrailLimit(fwdDelta, s.trailTarget);
+				if (s.state === VEHICLE_STATE.DRIVING && this.seekerCineElapsedSec < 0) {
+					const fwdDelta = Math.max(0.0, s.dist - this.displayDist);
+					const prevLimit = this.trailLengthLimit;
+					this.trailLengthLimit = Math.max(MIN_TRAIL_LENGTH, Math.min(MAX_TRAIL_LENGTH, s.trailTarget));
+					if (fwdDelta <= EPS && this.trailLengthLimit < prevLimit) {
+						this.trimTrailTail();
+						this.updateTrailUVs();
 					}
 				}
 				this.driveTo(s.dist);
+				if (this.seekerCineElapsedSec >= 0) {
+					if (this.state !== VEHICLE_STATE.DRIVING) {
+						this.seekerCineElapsedSec = -1.0;
+						this.seekerCineStartTick = -1.0;
+					} else {
+						// Lock cinematic progression directly to authoritative server `renderTick` so low FPS never desyncs from server resume
+						if (this.seekerCineStartTick < 0) {
+							this.seekerCineStartTick = renderTick;
+							this.seekerCineStoppedDist = this.displayDist;
+						}
+						this.seekerCineElapsedSec = Math.max(0.0, (renderTick - this.seekerCineStartTick) * TICK_DT);
+						const serverResumed =
+							this.seekerCineElapsedSec >= 0.45 && this.displayDist > this.seekerCineStoppedDist + 0.35;
+						// Re-anchor during the initial 2-tick interpolation settle before the vehicle fully halts
+						if (this.seekerCineElapsedSec < 0.12 && !serverResumed && this.displayDist > this.seekerCineStoppedDist + 1e-4) {
+							this.seekerCineStoppedDist = this.displayDist;
+							this.seekerCineStartTailDist = Math.min(this.displayDist, this.displayDist - this.seekerCineStartLimit);
+							const historyMin = Math.max(
+								this.trailHistoryStartDist,
+								this.trailWalls.length > 0 ? this.trailWalls[0].startDist : this.displayDist
+							);
+							this.seekerCineTargetTailDist = Math.min(
+								this.seekerCineStartTailDist,
+								Math.max(historyMin, this.displayDist - MAX_TRAIL_LENGTH)
+							);
+						}
+						const growElapsed = Math.max(0.0, this.seekerCineElapsedSec - SEEKER_CINEMATIC_PULL_OUT_SEC);
+						const u = serverResumed ? 1.0 : Math.min(1.0, growElapsed / SEEKER_CINEMATIC_GROW_SEC);
+						const e = u * u * (3.0 - 2.0 * u);
+						const prevTail = this.trailTailDist;
+						this.trailLengthLimit =
+							this.seekerCineStartLimit + (MAX_TRAIL_LENGTH - this.seekerCineStartLimit) * e;
+						this.trailTailDist =
+							this.seekerCineStartTailDist + (this.seekerCineTargetTailDist - this.seekerCineStartTailDist) * e;
+						this.refreshTrailWallsInRange(prevTail, this.trailTailDist);
+						this.updateTrailUVs();
+						if (serverResumed || this.seekerCineElapsedSec >= SEEKER_CINEMATIC_DURATION_SEC) {
+							const prevTailEnd = this.trailTailDist;
+							this.trailLengthLimit = MAX_TRAIL_LENGTH;
+							this.trailTailDist = this.seekerCineTargetTailDist;
+							this.refreshTrailWallsInRange(prevTailEnd, this.trailTailDist);
+							this.updateTrailUVs();
+							this.seekerCineElapsedSec = -1.0;
+							this.seekerCineStartTick = -1.0;
+						}
+					}
+				}
 			} else if (s.state === VEHICLE_STATE.DEREZ || s.state === VEHICLE_STATE.EXPLODING) {
 				if (this.state === VEHICLE_STATE.DRIVING || this.state === VEHICLE_STATE.REWINDING) {
 					this.driveTo(s.dist);
@@ -1734,7 +1899,11 @@ export class Vehicle {
 				strafeImpulse: this.strafeImpulse,
 				isAirBorn: this.airBorn,
 				isRewinding: this.state === VEHICLE_STATE.REWINDING,
-				braking: this.state === VEHICLE_STATE.DRIVING && (this.braking || this.localBrakingInput)
+				braking: this.state === VEHICLE_STATE.DRIVING && (this.braking || this.localBrakingInput),
+				objectiveLocalYaw:
+					this.objectiveWorldYaw !== null
+						? this.objectiveWorldYaw - MathUtils.degToRad(this.ry)
+						: null
 			});
 		}
 
@@ -1804,6 +1973,9 @@ export class Vehicle {
 
 		if (target < this.trailTailDist) {
 			this.trailTailDist = target;
+			if (this.trailWalls.length === 0) {
+				this.trailHistoryStartDist = target;
+			}
 		}
 
 		if (this.trailWalls.length > 0) {
@@ -2236,39 +2408,44 @@ export class Vehicle {
 		this.updateTrailUVs();
 	}
 
-	/**
-	 * Smoothly retracts the trailing tail of the light wall so rendered trail length tracks the
-	 * dynamic `trailLengthLimit` (25 on speedpad, 50 on regular floor, 100 while a Seeker follows), compacting
-	 * dropped segments and keeping history bounded.
-	 */
-	private slewTrailLimit(deltaDist: number, target: number): void {
-		const step = deltaDist * TRAIL_LENGTH_TRANSITION_RATE;
-		if (this.trailLengthLimit > target) {
-			this.trailLengthLimit = Math.max(target, this.trailLengthLimit - step);
-		} else {
-			this.trailLengthLimit = Math.min(target, this.trailLengthLimit + step);
+	/** Refreshes geometry for every retained wall segment whose range overlaps `[min(a,b), max(a,b)]`. */
+	private refreshTrailWallsInRange(distA: number, distB: number): void {
+		if (this.trailWalls.length === 0) return;
+		const lo = Math.min(distA, distB) - 1e-3;
+		const hi = Math.max(distA, distB) + 1e-3;
+		for (let i = 0; i < this.trailWalls.length; i++) {
+			const w = this.trailWalls[i];
+			if (w.endDist >= lo && w.startDist <= hi) {
+				this.updateWallGeometry(w);
+			}
 		}
 	}
 
 	private trimTrailTail(): void {
-		const targetTail = this.displayDist - this.trailLengthLimit;
-		if (targetTail > this.trailTailDist) {
-			this.trailTailDist = targetTail;
+		const prevTail = this.trailTailDist;
+		if (this.seekerCineElapsedSec < 0) {
+			const targetTail = this.displayDist - this.trailLengthLimit;
+			if (targetTail > this.trailTailDist) {
+				this.trailTailDist = targetTail;
+			}
 		}
 		if (this.trailWalls.length === 0) return;
 
+		// Retain driven trail geometry up to MAX_TRAIL_LENGTH + 15u behind the vehicle so befriending a Seeker
+		// can smoothly unfurl the full 100u trail backward along exact driven history (corners + jump arches).
+		const retainFloor = this.displayDist - (MAX_TRAIL_LENGTH + 15.0);
 		let dropCount = 0;
 		while (
 			dropCount < this.trailWalls.length - 1 &&
-			this.trailWalls[dropCount].endDist <= this.trailTailDist + 1e-4
+			this.trailWalls[dropCount].endDist <= retainFloor + 1e-4
 		) {
 			dropCount++;
 		}
 		if (dropCount > 0) {
 			this.trailWalls.splice(0, dropCount);
 			this.compactTrailWalls();
-		} else if (this.trailTailDist > this.trailWalls[0].startDist + 1e-4) {
-			this.updateWallGeometry(this.trailWalls[0]);
+		} else if (Math.abs(this.trailTailDist - prevTail) > 1e-5) {
+			this.refreshTrailWallsInRange(prevTail, this.trailTailDist);
 		}
 
 		// Prune old path legs & jumps strictly past the maximum rewind window (200 units > 160-unit rewind)

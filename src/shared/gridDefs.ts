@@ -23,7 +23,9 @@ import {
 	MINIGAME_ROUND_COUNT,
 	MINIGAME_SPIRE_RISE_DURATION,
 	MINIGAME_VEHICLE_FADE_DURATION,
+	CENTERPIECE_OCTAGON_MANHATTAN_GRID,
 	CENTERPIECE_RADIUS_GRID,
+	isOffsetInsideCenterpiece,
 	OUTER_SQUARE_COUNT,
 	OUTER_SQUARE_LAYOUTS,
 	PERIMETER_MINIGAMES,
@@ -97,7 +99,9 @@ export {
 	MINIGAME_ROUND_COUNT,
 	MINIGAME_SPIRE_RISE_DURATION,
 	MINIGAME_VEHICLE_FADE_DURATION,
+	CENTERPIECE_OCTAGON_MANHATTAN_GRID,
 	CENTERPIECE_RADIUS_GRID,
+	isOffsetInsideCenterpiece,
 	OUTER_SQUARE_COUNT,
 	OUTER_SQUARE_LAYOUTS,
 	PERIMETER_MINIGAMES,
@@ -156,25 +160,35 @@ export const GRID_SPACING = 5;
 export const GRID_HALF_EXTENT = 100; // 100 intervals * 5 units = 500.0 world halfSize
 export const GRID_SIZE = GRID_HALF_EXTENT * 2 + 1; // 201 x 201 intersections
 
-/** Absolute maximum light-trail length in grid intersections (20 intersections = 100 world units); used while a Seeker follows. */
+/** Absolute maximum light-trail length in grid intersections (20 intersections = 100 world units); 5x default while a Seeker follows. */
 export const MAX_TRAIL_INTERSECTIONS = 20;
-/** Absolute maximum light-trail length in world units (100.0); applies while a Seeker follows the vehicle. */
+/** Absolute maximum light-trail length in world units (100.0); 5x default while a Seeker follows the vehicle. */
 export const MAX_TRAIL_LENGTH = MAX_TRAIL_INTERSECTIONS * GRID_SPACING;
-/** Regular-floor trail length in grid intersections (10 intersections = 50 world units). */
-export const FLOOR_TRAIL_INTERSECTIONS = 10;
-/** Regular-floor trail length in world units (50.0). */
+/** Default light-trail length in grid intersections (4 intersections = 20 world units) with no modifiers active. */
+export const FLOOR_TRAIL_INTERSECTIONS = 4;
+/** Default light-trail length in world units (20.0) on regular floor or speedpads with no other mechanics active. */
 export const FLOOR_TRAIL_LENGTH = FLOOR_TRAIL_INTERSECTIONS * GRID_SPACING;
-/** Trail length while on a speedpad in grid intersections (5 intersections = 25 world units). */
-export const SPEEDPAD_TRAIL_INTERSECTIONS = 5;
-/** Trail length while on a speedpad in world units (25.0). */
-export const SPEEDPAD_TRAIL_LENGTH = SPEEDPAD_TRAIL_INTERSECTIONS * GRID_SPACING;
+/** Minimum light-trail length in grid intersections (4 intersections = 20 world units; moths stop eating at default length). */
+export const MIN_TRAIL_INTERSECTIONS = FLOOR_TRAIL_INTERSECTIONS;
+/** Minimum light-trail length in world units (20.0). */
+export const MIN_TRAIL_LENGTH = FLOOR_TRAIL_LENGTH;
 /** Rate (trail-limit units per world unit driven) at which dynamic trail limit smoothly transitions between limits. */
 export const TRAIL_LENGTH_TRANSITION_RATE = 1.0;
+/** Minimum shrink rate (units/sec) when shortening an over-limit trail (e.g. after a Seeker breaks away). */
+export const TRAIL_SHRINK_MIN_RATE_PER_SEC = 20.0;
 
-/** Target trail-length limit for the vehicle's current context (followed by a Seeker > speedpad > regular floor). */
-export function getTargetTrailLength(speedpadBoosted: boolean, seekerBoost: boolean): number {
-	return seekerBoost ? MAX_TRAIL_LENGTH : speedpadBoosted ? SPEEDPAD_TRAIL_LENGTH : FLOOR_TRAIL_LENGTH;
+/** Target trail-length limit for the vehicle's current Seeker state (5x while followed by a Seeker, 20u otherwise). */
+export function getTargetTrailLength(seekerBoost: boolean): number {
+	return seekerBoost ? MAX_TRAIL_LENGTH : FLOOR_TRAIL_LENGTH;
 }
+
+/** Seeker befriending trail-lengthening cinematic timing (seconds). Camera pans back in lockstep with trail growth. */
+export const SEEKER_CINEMATIC_PULL_OUT_SEC = 0.0;
+export const SEEKER_CINEMATIC_GROW_SEC = 1.90;
+export const SEEKER_CINEMATIC_HOLD_SEC = 0.30;
+export const SEEKER_CINEMATIC_DURATION_SEC =
+	SEEKER_CINEMATIC_PULL_OUT_SEC + SEEKER_CINEMATIC_GROW_SEC + SEEKER_CINEMATIC_HOLD_SEC;
+export const SEEKER_CINEMATIC_RETURN_SEC = 0.75;
 
 /**
  * Number of grid intervals spanned by a jump:
@@ -657,11 +671,11 @@ export const SPEED_TIER_OPTIONS: VehicleSpeedTier[] = ['SLOWER', 'STANDARD', 'HU
 
 /**
  * Every vehicle has one fixed speed tier (speed is no longer a separate player/CPU option):
- * Spectrum & None are 'SLOWER', Prototype & Interceptor are 'STANDARD', VTOL Drone (HYPERDRONE) & Holo Cycle (HOLOCYCLE) are 'HURRY'.
+ * Spectrum & Rover are 'SLOWER', Prototype & Interceptor are 'STANDARD', VTOL Drone (HYPERDRONE) & Holo Cycle (HOLOCYCLE) are 'HURRY'.
  */
 export const VEHICLE_SPEED_TIERS: Readonly<Record<string, VehicleSpeedTier>> = {
 	SPECTRUM: 'SLOWER',
-	NONE: 'SLOWER',
+	ROVER: 'SLOWER',
 	PROTOTYPE: 'STANDARD',
 	INTERCEPTOR: 'STANDARD',
 	HOLOCYCLE: 'HURRY',

@@ -39,11 +39,12 @@ import {
 	applyDroneStabilization
 } from './cameras.js';
 import { setSceneSkybox } from './farFog.js';
-import { NeonCity, type PickupSpireObject } from './neonCity.js';
+import { NeonCity, type GreeneryWakeSource, type PickupSpireObject } from './neonCity.js';
 import { createPrototypeBike } from './prototypeBike.js';
 import { createInterceptorCar } from './interceptorCar.js';
 import { createHyperDrone } from './hyperDrone.js';
 import { createHoloCycle } from './holoCycle.js';
+import { createRoverTank } from './roverTank.js';
 import { createSpectrumOrb } from './spectrumOrb.js';
 import type { VehicleVisualInstance } from './vehicleVisual.js';
 
@@ -89,6 +90,7 @@ export class Intro {
 	private readonly _currVehicleWorldQuat = new Quaternion();
 	private readonly _vehicleDelta = new Vector3();
 	private readonly _vehicleFwd = new Vector3();
+	private readonly _introWake: [GreeneryWakeSource] = [{ x: 0, y: 0, z: 0, vx: 0, vz: 0 }];
 	private hasPrevVehicleWorldPos = false;
 	private droneCameraNode: Object3D | null = null;
 	private mixerVehicle: AnimationMixer | null = null;
@@ -267,7 +269,9 @@ export class Intro {
 				visual = createHoloCycle(this.currentVehicleColor, 3);
 			} else if (this.currentVehicleType === 'SPECTRUM') {
 				visual = createSpectrumOrb(this.currentVehicleColor, 3);
-			} else if (this.currentVehicleType !== 'NONE') {
+			} else if (this.currentVehicleType === 'ROVER') {
+				visual = createRoverTank(this.currentVehicleColor, 3);
+			} else {
 				visual = createPrototypeBike(this.currentVehicleColor, 3);
 			}
 			if (visual) {
@@ -275,7 +279,6 @@ export class Intro {
 				this.activeVisual = visual;
 				this.vehicleContainer.add(visual.solidGroup);
 			}
-			// 'NONE' leaves vehicleContainer empty
 		} catch (err) {
 			console.warn('[Intro] Failed to build intro vehicle model:', err);
 		}
@@ -601,6 +604,7 @@ export class Intro {
 
 		// Compute floor-synchronized forward travel distance for animated wheel spin
 		let forwardDelta = 0.0;
+		let introWakeCount = 0;
 		if (this.vehicleRoot) {
 			this.vehicleRoot.updateMatrixWorld(true);
 			this.vehicleContainer.getWorldPosition(this._currVehicleWorldPos);
@@ -614,11 +618,21 @@ export class Intro {
 					this._vehicleFwd.y = 0.0;
 					const sign = this._vehicleDelta.dot(this._vehicleFwd) >= 0.0 ? 1.0 : -1.0;
 					forwardDelta = sign * planarDist;
+					if (dt > 1e-4) {
+						const w = this._introWake[0];
+						w.x = this._currVehicleWorldPos.x;
+						w.y = this._currVehicleWorldPos.y;
+						w.z = this._currVehicleWorldPos.z;
+						w.vx = this._vehicleDelta.x / dt;
+						w.vz = this._vehicleDelta.z / dt;
+						introWakeCount = 1;
+					}
 				}
 			}
 			this._prevVehicleWorldPos.copy(this._currVehicleWorldPos);
 			this.hasPrevVehicleWorldPos = true;
 		}
+		this.neonCity.updateGreeneryWake(dt, this._introWake, introWakeCount);
 
 		if (this.activeVisual) {
 			const approxSpeed = dt > 1e-4 ? Math.abs(forwardDelta) / dt : 0.0;
@@ -671,6 +685,7 @@ export class Intro {
 
 		// Keep environmental city effects (circuit ring floor ripple, power tower, speedpads, pickup spires) alive
 		this.neonCity.update(dt, this.camera);
+		this.neonCity.updateGreeneryWake(dt, this._introWake, 0);
 		this.introSpireLeft?.update(dt);
 		this.introSpireRight?.update(dt);
 

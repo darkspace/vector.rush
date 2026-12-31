@@ -8,7 +8,7 @@ import { getVehicleSpeedTier } from '../shared/gridDefs.js';
 import type { LeaderboardEntry } from './leaderboard.js';
 
 const MAX_PERSISTED_BOTS = 3;
-const VALID_BOT_VEHICLES = new Set(['PROTOTYPE', 'SPECTRUM', 'INTERCEPTOR', 'HYPERDRONE', 'HOLOCYCLE', 'NONE']);
+const VALID_BOT_VEHICLES = new Set(['PROTOTYPE', 'SPECTRUM', 'INTERCEPTOR', 'HYPERDRONE', 'HOLOCYCLE', 'ROVER']);
 
 export interface PersistedBotConfig {
 	name: string;

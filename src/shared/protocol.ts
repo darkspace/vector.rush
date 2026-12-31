@@ -92,7 +92,7 @@ export interface WormUpdateMsg {
 	eventIds?: number[];
 }
 
-/** A Seeker: glides along straight legs on its own, or follows `ownerId` (clients animate the following flight). */
+/** A Seeker: glides along straight legs on its own, follows `ownerId`, or hovers in front of a crab to distract it. */
 export interface SeekerState {
 	id: number;
 	/** Player it is following (0 while roaming). */
@@ -104,9 +104,17 @@ export interface SeekerState {
 	toZ: number;
 	legElapsedSec: number;
 	legDurationSec: number;
+	/** Creature id this Seeker is currently hovering in front of to distract, if any. */
+	distractCreatureId?: number;
+	/** Fixed world spot where it hovers while distracting a creature. */
+	distractX?: number;
+	distractZ?: number;
+	/** World spot of the creature it faces while distracting it. */
+	distractLookX?: number;
+	distractLookZ?: number;
 }
 
-export type SeekerUpdateReason = 'spawn' | 'roam' | 'befriend' | 'lost';
+export type SeekerUpdateReason = 'spawn' | 'roam' | 'befriend' | 'lost' | 'distract' | 'return';
 
 export interface SeekerEvent {
 	reason: SeekerUpdateReason;
@@ -290,7 +298,7 @@ export interface PlayerSnapshot {
 	collisionReason: CollisionReason;
 	speedpadBoosted?: boolean;
 	trailLengthLimit?: number;
-	/** Length the trail limit is moving toward (Seekers raise it; speedpads, Light Moths and Hunters lower it). */
+	/** Length the trail limit is moving toward (Seekers raise it 5x; Light Moths and Hunters lower/cap it). */
 	trailTarget?: number;
 	trailSegments: TrailSegmentSnapshot[];
 	score: number;
@@ -596,7 +604,7 @@ export function writeStateTickPlayer(
 	view.setUint32(offset + 22, lastSeq >>> 0, true);
 	view.setUint32(offset + 26, score < 0 ? 0 : (score >>> 0), true);
 	view.setFloat64(offset + 30, dist, true);
-	view.setUint8(offset + 38, Math.round(trailTarget / GRID_SPACING));
+	view.setUint8(offset + 38, Math.max(0, Math.min(255, Math.round(trailTarget * 2))));
 }
 
 export function writeStateTickEvent(
@@ -721,7 +729,7 @@ export function decodeStateTickBinary(view: DataView, byteLength: number): State
 			dist: view.getFloat64(pOff + 30, true),
 			finishedMinigame: (flags & 0x2000) !== 0,
 			braking: (flags & 0x4000) !== 0,
-			trailTarget: view.getUint8(pOff + 38) * GRID_SPACING
+			trailTarget: view.getUint8(pOff + 38) * 0.5
 		});
 	}
 

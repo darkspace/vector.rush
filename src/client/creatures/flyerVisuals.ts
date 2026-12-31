@@ -18,7 +18,8 @@ import {
 	type JellyState,
 	type MothState
 } from '../../shared/creatureDefs.js';
-import { POWER_COLLECTORS } from '../../shared/gridDefs.js';
+import { gridToWorld, POWER_COLLECTORS, worldToGrid } from '../../shared/gridDefs.js';
+import { type EnergyCircleEndpoints } from '../energyCircles.js';
 import { type PathPoint } from '../seekerFlock.js';
 import {
 	type CreatureBlip,
@@ -28,8 +29,10 @@ import {
 	createBlip,
 	createCreatureModel,
 	createFloorMaterial,
+	distanceToRectXZ,
 	DROP_HEIGHT,
 	ease,
+	FloorLoopRect,
 	Flyer,
 	swingOut,
 	wrapAngle
@@ -66,9 +69,14 @@ export class MothVisual extends CreatureVisual<MothState> {
 	private readonly tail = [this.model.bone('Tail1'), this.model.bone('Tail2')];
 	private readonly collectorBlip: CreatureBlip = createBlip(0xffd23c);
 	private readonly atCollector = [this.collectorBlip];
+	public readonly energyEndpoints: EnergyCircleEndpoints = {
+		active: false,
+		from: new Vector3(),
+		to: new Vector3()
+	};
 	private flap = 0;
 	private power = 0.5;
-	private sparkIn = 0;
+	private circleEmitCarry = 0;
 
 	constructor() {
 		super();
@@ -80,13 +88,19 @@ export class MothVisual extends CreatureVisual<MothState> {
 		super.begin(state);
 		this.flyer.reset();
 		this.flap = state.id * 2.1;
+		this.circleEmitCarry = 0;
+		this.energyEndpoints.active = false;
 	}
 
-	public override getObjectives(viewerId: number): readonly CreatureBlip[] {
+	public override end(): void {
+		this.energyEndpoints.active = false;
+		super.end();
+	}
+
+	public override getObjectives(_viewerId: number): readonly CreatureBlip[] {
 		const s = this.state;
 		if (!s || s.beatenSec >= 0) return [];
-		if (s.ownerId === 0) return this.blips;
-		return s.ownerId === viewerId ? this.atCollector : []; // One on somebody else's trail is theirs to lead
+		return s.ownerId === 0 ? this.blips : [];
 	}
 
 	public update(dt: number, ctx: CreatureContext): void {
@@ -111,18 +125,12 @@ export class MothVisual extends CreatureVisual<MothState> {
 			);
 			stiffness = 9;
 		} else if (rider) {
-			// Nibbling at the end of the trail, right behind it; a second one takes the other side
+			// Nibbling at the end of the trail, right behind it
 			rider.sampleTrailTail(_pt);
 			const side = s.id % 2 === 0 ? 1 : -1;
 			const sway = side * (0.7 + 0.8 * Math.sin(t * 3.1));
 			_target.set(_pt.x - _pt.dirZ * sway, 2.0 + 0.45 * Math.sin(t * 5.3), _pt.z + _pt.dirX * sway);
 			stiffness = 9;
-			this.sparkIn -= dt;
-			if (this.sparkIn <= 0 && this.flyer.pos.distanceTo(_target) < 7) {
-				this.sparkIn = 0.09;
-				_to.set(_pt.x, 1.2, _pt.z);
-				ctx.sparks.burst(_to, rider.currentColor.getHex(), 2, 4, 0.5);
-			}
 		} else {
 			_target.set(
 				glideX(s) + Math.sin(t * 1.7) * 1.8,
@@ -156,6 +164,32 @@ export class MothVisual extends CreatureVisual<MothState> {
 		this.head.rotation.set(rider ? 0.3 + 0.15 * Math.sin(t * 11) : 0.08 * Math.sin(t * 1.6), 0.35 * Math.sin(t * 0.8), 0);
 		this.tail[0].rotation.set(0.1 * Math.sin(t * 2.2) - 0.1 * beat, this.flyer.yawRate * 0.06, 0);
 		this.tail[1].rotation.set(0.16 * Math.sin(t * 2.2 - 0.9) - 0.12 * beat, this.flyer.yawRate * 0.08, 0);
+
+		// Reverse energy circles: siphon glowing round circles from the trail end into the Light Moth's head
+		if (s.beatenSec < 0 && rider && s.feeding && this.flyer.pos.distanceTo(_target) < 8.5) {
+			this.object.updateMatrixWorld(true);
+			const tailY = rider.getHeightAtDist(rider.getTrailTailDist()) + 1.05;
+			this.energyEndpoints.from.set(_pt.x, tailY, _pt.z);
+			this.energyEndpoints.to.set(0, 0, 0.55);
+			this.head.localToWorld(this.energyEndpoints.to);
+			this.energyEndpoints.active = true;
+			this.circleEmitCarry += dt * 14;
+			const emitCount = Math.floor(this.circleEmitCarry);
+			if (emitCount > 0) {
+				this.circleEmitCarry -= emitCount;
+				ctx.energyCircles.spawn(s.id, rider.currentColor, Math.min(3, emitCount), {
+					spread: 0.28,
+					lifeSec: 0.36,
+					startRadius: 0.85,
+					peakRadius: 1.25,
+					endRadius: 0.30,
+					reverseEase: true
+				});
+			}
+		} else {
+			this.energyEndpoints.active = false;
+			this.circleEmitCarry = 0;
+		}
 	}
 }
 
@@ -164,9 +198,16 @@ export class MothVisual extends CreatureVisual<MothState> {
 // --------------------------------------------------------------------------------
 
 const HUNTER_SCALE = 0.62;
-/** Where it holds on to a vehicle: above its rear, looking forward over it. */
-const GRIP_BACK = 1.5;
-const GRIP_HEIGHT = 2.3;
+/** Per-vehicle roof perch so the Hunter sits cleanly on top of each hull without clipping in. */
+const DEFAULT_HUNTER_PERCH = { back: 0.8, height: 4.35 };
+const HUNTER_PERCH_BY_VEHICLE: Record<string, { back: number; height: number }> = {
+	PROTOTYPE: { back: 0.8, height: 4.35 },
+	HOLOCYCLE: { back: 0.8, height: 4.4 },
+	INTERCEPTOR: { back: 0.7, height: 2.95 },
+	HYPERDRONE: { back: 0.8, height: 3.3 },
+	ROVER: { back: 0.7, height: 4.85 },
+	SPECTRUM: { back: 0.2, height: 6.0 }
+};
 
 export class HunterVisual extends CreatureVisual<HunterState> {
 	public readonly kind = 'hunter';
@@ -210,7 +251,6 @@ export class HunterVisual extends CreatureVisual<HunterState> {
 	public update(dt: number, ctx: CreatureContext): void {
 		const s = this.state!;
 		s.legElapsedSec += dt;
-		if (s.mode === 'clamped') s.clampSec = Math.max(0, s.clampSec - dt);
 		const arrival = this.getArrival();
 		this.object.visible = s.ageSec >= s.delaySec;
 		const t = ctx.time + s.id * 2.9;
@@ -228,10 +268,15 @@ export class HunterVisual extends CreatureVisual<HunterState> {
 		}
 		if (clamped) {
 			rider.samplePath(rider.getPathDist(), _pt);
-			_target.set(rider.position.x - _pt.dirX * GRIP_BACK, rider.position.y + GRIP_HEIGHT, rider.position.z - _pt.dirZ * GRIP_BACK);
+			const perch = HUNTER_PERCH_BY_VEHICLE[rider.getVehicleType()] ?? DEFAULT_HUNTER_PERCH;
+			_target.set(
+				rider.position.x - _pt.dirX * perch.back,
+				rider.position.y + perch.height,
+				rider.position.z - _pt.dirZ * perch.back
+			);
 			// Wrestling with the vehicle
-			_target.x += _pt.dirZ * Math.sin(t * 13) * 0.16;
-			_target.z -= _pt.dirX * Math.sin(t * 13) * 0.16;
+			_target.x += _pt.dirZ * Math.sin(t * 13) * 0.14;
+			_target.z -= _pt.dirX * Math.sin(t * 13) * 0.14;
 			wantYaw = Math.atan2(_pt.dirX, _pt.dirZ);
 		} else if (s.beatenSec >= 0) {
 			_target.copy(this.flyer.pos).setY(Math.min(6, this.flyer.pos.y + 1));
@@ -246,7 +291,7 @@ export class HunterVisual extends CreatureVisual<HunterState> {
 			0,
 			this.pos.x,
 			this.pos.z,
-			clamped ? 'JUMP OVER ANY LIGHT TRAIL TO SHAKE IT OFF' : 'LET A HUNTER GRAB YOU, THEN JUMP A TRAIL'
+			clamped ? 'DRIVE UNDER ANY TRAIL ARC TO SHAKE IT OFF' : 'LET A HUNTER GRAB YOU, THEN DRIVE UNDER A TRAIL ARC'
 		);
 		this.flyer.applyTo(this.object);
 		if (clamped) this.object.rotation.set(0.24, this.flyer.yaw, this.flyer.bank * 0.4 + Math.sin(t * 13) * 0.06);
@@ -266,8 +311,16 @@ export class HunterVisual extends CreatureVisual<HunterState> {
 				sgn * (0.3 * this.lunge + 0.45 * held),
 				sgn * (0.08 * Math.sin(t * 2.4) + 0.12 * twitch * (1 - this.lunge) - 0.1 + 0.5 * held)
 			);
-			this.arms[i].rotation.set(MathUtils.lerp(0.75, -0.25, this.lunge) + 0.95 * held, sgn * -0.1, 0);
-			this.fores[i].rotation.set(MathUtils.lerp(-0.9, 0.1, this.lunge) + 0.5 * held, sgn * (0.2 * this.lunge - 0.45 * held), 0);
+			this.arms[i].rotation.set(
+				MathUtils.lerp(0.75, -0.25, this.lunge) + 0.65 * held,
+				sgn * (-0.1 + 0.28 * held),
+				sgn * -0.12 * held
+			);
+			this.fores[i].rotation.set(
+				MathUtils.lerp(-0.9, 0.1, this.lunge) + 0.35 * held,
+				sgn * (0.2 * this.lunge - 0.35 * held),
+				0
+			);
 			const flame = 0.5 + 0.7 * this.lunge - 0.35 * held + 0.12 * Math.sin(t * 37 + i * 2);
 			this.flames[i].scale.set(1, 1, Math.max(0.1, flame));
 			for (let k = 0; k < 3; k++) {
@@ -313,8 +366,10 @@ export class JellyVisual extends CreatureVisual<JellyState> {
 	private readonly ribbons: Object3D[][] = [];
 	private readonly ring: Mesh;
 	private readonly ringMat: MeshBasicMaterial;
+	private readonly loopRect = new FloorLoopRect(0xff6a2a);
 	private pulse = 0;
 	private low = 0;
+	private ice = 0;
 	private lagX = 0;
 	private lagZ = 0;
 
@@ -322,11 +377,11 @@ export class JellyVisual extends CreatureVisual<JellyState> {
 		super();
 		for (let k = 0; k < TENTACLES; k++) this.tentacles.push([0, 1, 2].map((j) => this.model.bone(`T${k}_${j}`)));
 		for (let k = 0; k < RIBBONS; k++) this.ribbons.push([0, 1].map((j) => this.model.bone(`R${k}_${j}`)));
-		this.ringMat = createFloorMaterial(0x4ff0ff);
+		this.ringMat = createFloorMaterial(0xff6a2a);
 		this.ring = new Mesh(sJellyRing, this.ringMat);
 		this.ring.position.y = 0.11;
 		this.ring.renderOrder = 3;
-		this.object.add(this.model.object, this.ring);
+		this.object.add(this.model.object, this.ring, this.loopRect.mesh);
 		this.blips.push(createBlip(0xc65cff));
 	}
 
@@ -334,52 +389,66 @@ export class JellyVisual extends CreatureVisual<JellyState> {
 		super.begin(state);
 		this.flyer.reset();
 		this.pulse = state.id * 1.9;
+		this.ice = 0;
+		this.loopRect.reset();
 	}
 
 	public update(dt: number, ctx: CreatureContext): void {
 		const s = this.state!;
-		s.legElapsedSec += dt;
 		const arrival = this.getArrival();
 		const beaten = s.beatenSec >= 0;
+		const frozen = s.frozenSec > 0 && !beaten;
+		if (frozen) s.frozenSec = Math.max(0.01, s.frozenSec - dt);
+		else s.legElapsedSec += dt;
+		this.ice = MathUtils.damp(this.ice, frozen ? 1 : 0, 10, dt);
+		const thaw = frozen && s.frozenSec < 2.2 ? 1 - s.frozenSec / 2.2 : 0;
+		const iceFx = this.ice * (1 - thaw * (0.35 + 0.35 * Math.sin(ctx.time * 21)));
+		this.model.fx.body.x = iceFx;
+
 		const t = ctx.time + s.id * 2.3;
 		const bob = getJellyHeight(s);
 		_target.set(glideX(s), bob + (1 - ease(arrival)) * DROP_HEIGHT * 0.6, glideZ(s));
 		if (beaten) _target.copy(this.flyer.pos).setY(5);
-		this.flyer.follow(_target, 5, dt);
+		this.flyer.follow(_target, frozen ? 12 : 5, dt);
 		if (arrival >= 1 && !beaten) this.flyer.pos.y = MathUtils.damp(this.flyer.pos.y, bob, 12, dt); // Its height decides whether a jump gets it
 		this.pos.copy(this.flyer.pos);
-		const poppable = !beaten && arrival >= 1 && bob <= JELLY_POP_MAX_Y;
+		const poppable = !beaten && !frozen && arrival >= 1 && bob <= JELLY_POP_MAX_Y;
 		this.setBlip(
 			this.blips[0],
 			0,
 			this.pos.x,
 			this.pos.z,
-			poppable ? 'JUMP THROUGH THE JELLYFISH NOW' : 'JUMP THROUGH A JELLYFISH WHEN IT DIPS DOWN'
+			frozen
+				? 'LOOP THE FROZEN JELLYFISH TO FINISH IT'
+				: poppable
+					? 'JUMP THROUGH THE JELLYFISH NOW TO FREEZE IT'
+					: 'JUMP THROUGH A JELLYFISH WHEN IT DIPS DOWN'
 		);
 
-		// Sinks with a wide open bell and squeezes itself back up
+		// Sinks with a wide open bell and squeezes itself back up (still while frozen)
+		const live = 1 - this.ice;
 		this.low = MathUtils.damp(this.low, 1 - MathUtils.smoothstep(this.pos.y, JELLY_LOW_Y, JELLY_LOW_Y + 5), 5, dt);
-		const rising = MathUtils.clamp(this.flyer.vel.y * 0.12, -1, 1);
-		this.pulse += dt * (2.3 + 2.2 * Math.max(0, rising));
-		const squeeze = Math.max(0, Math.sin(this.pulse)) ** 2 * (0.11 + 0.1 * Math.max(0, rising));
+		const rising = MathUtils.clamp(this.flyer.vel.y * 0.12, -1, 1) * live;
+		this.pulse += dt * (2.3 + 2.2 * Math.max(0, rising)) * live;
+		const squeeze = Math.max(0, Math.sin(this.pulse)) ** 2 * (0.11 + 0.1 * Math.max(0, rising)) * live;
 		const pop = beaten ? ease(s.beatenSec / 0.22) * (1 - ease((s.beatenSec - 0.22) / 0.3)) : 0;
 		this.bell.scale.set(1 - squeeze + pop * 0.5, 1 + squeeze * 1.1 + pop * 0.3, 1 - squeeze + pop * 0.5);
-		const beat = 1 + 0.12 * Math.sin(t * 4.2);
+		const beat = 1 + 0.12 * Math.sin(t * 4.2) * live;
 		this.core.scale.setScalar(beat);
-		this.core.rotation.y = t * 0.8;
+		this.core.rotation.y += dt * 0.8 * live;
 
 		// Everything hanging down trails behind the drift
-		this.lagX = MathUtils.damp(this.lagX, MathUtils.clamp(-this.flyer.vel.x * 0.05, -0.3, 0.3), 1.5, dt);
-		this.lagZ = MathUtils.damp(this.lagZ, MathUtils.clamp(-this.flyer.vel.z * 0.05, -0.3, 0.3), 1.5, dt);
+		this.lagX = MathUtils.damp(this.lagX, MathUtils.clamp(-this.flyer.vel.x * 0.05, -0.3, 0.3) * live, 1.5, dt);
+		this.lagZ = MathUtils.damp(this.lagZ, MathUtils.clamp(-this.flyer.vel.z * 0.05, -0.3, 0.3) * live, 1.5, dt);
 		for (let k = 0; k < TENTACLES; k++) {
 			const a = (Math.PI * 2 * k) / TENTACLES + 0.1;
 			const ox = Math.sin(a);
 			const oz = Math.cos(a);
 			const lag = ox * this.lagX + oz * this.lagZ;
 			for (let j = 0; j < 3; j++) {
-				const wave = Math.sin(t * 1.6 + k * 1.7 - j * 1.1);
+				const wave = Math.sin(t * 1.6 + k * 1.7 - j * 1.1) * live;
 				// Near the floor they spread out like a skirt instead of dragging on it
-				swingOut(this.tentacles[k][j], ox, oz, 0.1 * wave + lag + this.low * (j === 0 ? 0.75 : 0.38) - squeeze * 0.9, 0.12 * Math.sin(t * 1.1 + k + j));
+				swingOut(this.tentacles[k][j], ox, oz, 0.1 * wave + lag + this.low * (j === 0 ? 0.75 : 0.38) - squeeze * 0.9, 0.12 * Math.sin(t * 1.1 + k + j) * live);
 			}
 		}
 		for (let k = 0; k < RIBBONS; k++) {
@@ -387,19 +456,41 @@ export class JellyVisual extends CreatureVisual<JellyState> {
 			const ox = Math.sin(a);
 			const oz = Math.cos(a);
 			for (let j = 0; j < 2; j++) {
-				swingOut(this.ribbons[k][j], ox, oz, 0.12 * Math.sin(t * 1.3 + k * 2 - j) + this.low * 0.62 + ox * this.lagX + oz * this.lagZ);
+				swingOut(this.ribbons[k][j], ox, oz, 0.12 * Math.sin(t * 1.3 + k * 2 - j) * live + this.low * 0.62 + ox * this.lagX + oz * this.lagZ);
 			}
 		}
+		const shakeX = thaw > 0 ? Math.sin(ctx.time * 47 + s.id) * 0.1 * thaw : 0;
+		const shakeZ = thaw > 0 ? Math.cos(ctx.time * 53 + s.id) * 0.1 * thaw : 0;
 		this.object.position.set(this.pos.x, 0, this.pos.z);
-		this.model.object.position.y = this.pos.y;
-		this.model.object.rotation.set(this.flyer.vel.z * 0.02, t * 0.12, -this.flyer.vel.x * 0.02);
+		this.model.object.position.set(shakeX, this.pos.y, shakeZ);
+		this.model.object.rotation.set(this.flyer.vel.z * 0.02 * live, t * 0.12 * live, -this.flyer.vel.x * 0.02 * live);
 		this.model.object.scale.setScalar(JELLY_SCALE * burnOut(this.model, s.beatenSec));
 
-		// Lights up on the floor while a jump gets it
+		// Lights up on the floor while a jump freezes it; switches to an icy loop rectangle once frozen
 		const near = ctx.viewer ? 1 - MathUtils.smoothstep(Math.hypot(ctx.viewer.position.x - this.pos.x, ctx.viewer.position.z - this.pos.z), 70, 110) : 0;
-		const glow = beaten || arrival < 1 ? 0 : poppable ? 0.65 + 0.25 * Math.sin(ctx.time * 9) : 0.1;
+		const glow = beaten || frozen || arrival < 1 ? 0 : poppable ? 0.65 + 0.25 * Math.sin(ctx.time * 9) : 0.1;
 		this.ringMat.opacity = MathUtils.damp(this.ringMat.opacity, glow * near, 10, dt);
 		this.ring.visible = this.ringMat.opacity > 0.01;
 		this.ring.scale.setScalar(poppable ? 1 : 0.85);
+
+		if (arrival >= 1 && frozen) {
+			const gx = worldToGrid(s.fromX);
+			const gz = worldToGrid(s.fromZ);
+			const wMinX = gridToWorld(gx - 1);
+			const wMaxX = gridToWorld(gx + 1);
+			const wMinZ = gridToWorld(gz - 1);
+			const wMaxZ = gridToWorld(gz + 1);
+			let loopOpacity = 0;
+			if (ctx.viewer) {
+				const d = distanceToRectXZ(ctx.viewer.position.x, ctx.viewer.position.z, wMinX, wMaxX, wMinZ, wMaxZ);
+				loopOpacity = (0.48 + 0.22 * Math.sin(ctx.time * 5.2 + s.id)) * (1 - MathUtils.smoothstep(d, 60, 105));
+			}
+			// Snap bounds in local space relative to this.object.position so the floor frame stays locked to world grid lanes
+			this.loopRect.update(wMinX - this.pos.x, wMaxX - this.pos.x, wMinZ - this.pos.z, wMaxZ - this.pos.z, loopOpacity, dt, true);
+		} else if (beaten) {
+			this.loopRect.fadeOut(dt);
+		} else {
+			this.loopRect.reset();
+		}
 	}
 }

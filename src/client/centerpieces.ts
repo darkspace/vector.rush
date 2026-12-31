@@ -5,7 +5,13 @@ dark with their square, and rise and light up again with it.
 ***********************************************************************************/
 
 import { Color, Group, MathUtils, type Mesh, MeshStandardMaterial, type Object3D } from 'three';
-import { GRID_SQUARES, OUTER_SQUARE_COUNT, PERIMETER_MINIGAMES } from '../shared/gridDefs.js';
+import {
+	CENTERPIECE_RADIUS_GRID,
+	GRID_SPACING,
+	GRID_SQUARES,
+	OUTER_SQUARE_COUNT,
+	PERIMETER_MINIGAMES
+} from '../shared/gridDefs.js';
 import { cloneGltfScene } from './assetLoader.js';
 import { attachFarSkyboxFade } from './farFog.js';
 
@@ -14,7 +20,11 @@ export const CENTERPIECES_GLTF = 'assets/meshes/centerpieces.gltf?v=centerpieces
 const DESIGNS = ['Orrery', 'Lotus', 'Helix', 'Knot'] as const;
 /** By quadrant: NE, SE, SW, NW. */
 const COLORS: readonly number[] = [0x2fe0ff, 0xff4cc8, 0x55ffa8, 0xa678ff];
-const SINK_DEPTH = 50.0; // The tallest one is 46 units high
+/** Unscaled octagonal stone plinth apothem at y = 0 (circumradius 7.2 * cos(22.5°)). */
+const BASE_FLAT_HALF_UNSCALED = 7.2 * Math.cos(Math.PI / 8);
+/** Scale that snaps the four cardinal base edges flush onto the ±(CENTERPIECE_RADIUS_GRID * GRID_SPACING) = ±15 grid lines. */
+const CENTERPIECE_SCALE = (CENTERPIECE_RADIUS_GRID * GRID_SPACING) / BASE_FLAT_HALF_UNSCALED;
+const SINK_DEPTH = 50.0 * CENTERPIECE_SCALE; // Tallest sculpture is 46.17 * 2.255 = 104.1 units high
 const GLOW_INTENSITY = 1.9;
 const GLASS_INTENSITY = 0.5;
 
@@ -70,6 +80,7 @@ export class Centerpieces {
 				}
 			});
 			const { centerX, centerZ } = GRID_SQUARES[square];
+			root.scale.setScalar(CENTERPIECE_SCALE);
 			root.position.set(centerX, 0, centerZ);
 			this.group.add(root);
 			this.pieces.push({ square, root, spinners, glow: glow!, glass: glass! });

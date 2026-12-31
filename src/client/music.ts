@@ -7,6 +7,7 @@ import { isAudioForceMuted } from './audioMute.js';
 
 export interface AudioAnalysis {
 	bass: number;
+	beat: number;
 	mid: number;
 	treble: number;
 	level: number;
@@ -56,8 +57,19 @@ export class MusicManager {
 	/* Web Audio FFT Analyser */
 	private audioCtx: AudioContext | null = null;
 	private analyser: AnalyserNode | null = null;
+	private gainNode: GainNode | null = null;
 	private sourceNode: MediaElementAudioSourceNode | null = null;
 	private freqData: Uint8Array | null = null;
+
+	/* Adaptive bass / kick-beat onset detector state */
+	private lastAnalysisTime = 0;
+	private cachedAnalysis: AudioAnalysis = { bass: 0, beat: 0, mid: 0, treble: 0, level: 0 };
+	private bassAvg = 0.25;
+	private bassFloor = 0.12;
+	private bassCeil = 0.55;
+	private prevRawBass = 0;
+	private bassEnvelope = 0;
+	private beatEnvelope = 0;
 
 	/* 32-band spectrum analysis buffer & peak meter */
 	private spectrum32 = new Float32Array(32);
@@ -154,6 +166,28 @@ export class MusicManager {
 		window.addEventListener('touchstart', unlock, { passive: true });
 	}
 
+	private resetBeatDetector(): void {
+		this.bassAvg = 0.25;
+		this.bassFloor = 0.12;
+		this.bassCeil = 0.55;
+		this.prevRawBass = 0;
+		this.bassEnvelope = 0;
+		this.beatEnvelope = 0;
+		this.lastAnalysisTime = 0;
+	}
+
+	private applyOutputVolume(): void {
+		if (!this.audio) return;
+		if (this.gainNode && this.audioCtx) {
+			// Keep the <audio> element at full scale so the AnalyserNode always sees full dynamic range
+			// regardless of the user's Music Volume slider, while GainNode controls speaker loudness.
+			this.audio.volume = 1.0;
+			this.gainNode.gain.setTargetAtTime(this.volume, this.audioCtx.currentTime, 0.015);
+		} else {
+			this.audio.volume = this.volume;
+		}
+	}
+
 	private ensureAudioContext(): void {
 		if (this.audioCtx || typeof window === 'undefined') return;
 		try {
@@ -161,11 +195,19 @@ export class MusicManager {
 			if (!AudioContextClass || !this.audio) return;
 			this.audioCtx = new AudioContextClass();
 			this.analyser = this.audioCtx.createAnalyser();
-			this.analyser.fftSize = 256;
-			this.analyser.smoothingTimeConstant = 0.75;
+			// 2048-point FFT (~23 Hz/bin at 48 kHz) isolates true sub-bass & kick fundamentals (35-150 Hz)
+			// with low smoothing so sharp beat transients punch cleanly instead of smearing flat.
+			this.analyser.fftSize = 2048;
+			this.analyser.smoothingTimeConstant = 0.42;
+			this.analyser.minDecibels = -85;
+			this.analyser.maxDecibels = -18;
 			this.sourceNode = this.audioCtx.createMediaElementSource(this.audio);
+			this.gainNode = this.audioCtx.createGain();
+			this.gainNode.gain.value = this.volume;
 			this.sourceNode.connect(this.analyser);
-			this.analyser.connect(this.audioCtx.destination);
+			this.sourceNode.connect(this.gainNode);
+			this.gainNode.connect(this.audioCtx.destination);
+			this.audio.volume = 1.0;
 			this.freqData = new Uint8Array(this.analyser.frequencyBinCount);
 		} catch (err) {
 			console.warn('[MusicManager] Could not initialize Web Audio Analyser:', err);
@@ -191,7 +233,7 @@ export class MusicManager {
 			return Promise.resolve();
 		}
 		this.audio.muted = false;
-		this.audio.volume = this.volume;
+		this.applyOutputVolume();
 
 		const playPromise = this.audio.play();
 		if (playPromise !== undefined) {
@@ -218,6 +260,7 @@ export class MusicManager {
 		}
 		this.currentTrackId = trackId;
 		this.src = track.src;
+		this.resetBeatDetector();
 
 		if (this.audio) {
 			const wasPlaying = this.shouldPlay || (!this.audio.paused && !this.audio.ended);
@@ -230,7 +273,7 @@ export class MusicManager {
 			}
 			this.audio.load();
 			this.audio.muted = false;
-			this.audio.volume = this.volume;
+			this.applyOutputVolume();
 			if (wasPlaying) {
 				void this.play();
 			}
@@ -251,11 +294,15 @@ export class MusicManager {
 			if (this.forceMuted || this.volume <= 0) {
 				this.shouldPlay = false;
 				this.audio.muted = true;
-				this.audio.volume = 0;
+				if (this.gainNode && this.audioCtx) {
+					this.gainNode.gain.setTargetAtTime(0, this.audioCtx.currentTime, 0.01);
+				} else {
+					this.audio.volume = 0;
+				}
 				this.audio.pause();
 			} else {
 				this.audio.muted = false;
-				this.audio.volume = this.volume;
+				this.applyOutputVolume();
 				if (this.audio.paused) {
 					this.audio.preload = 'auto';
 					void this.play();
@@ -269,7 +316,7 @@ export class MusicManager {
 	}
 
 	public getVolume(): number {
-		return this.audio ? this.audio.volume : this.volume;
+		return this.volume;
 	}
 
 	public isPlaying(): boolean {
@@ -281,65 +328,124 @@ export class MusicManager {
 	}
 
 	public getAudioAnalysis(): AudioAnalysis {
+		const now = performance.now() * 0.001;
+		// Reuse the same frame's analysis across multiple Spectrum vehicles/previews so envelopes step once per frame
+		if (this.lastAnalysisTime > 0 && now - this.lastAnalysisTime < 0.004) {
+			return this.cachedAnalysis;
+		}
+		const dt = this.lastAnalysisTime > 0 ? Math.min(0.1, Math.max(0.001, now - this.lastAnalysisTime)) : 0.016;
+		this.lastAnalysisTime = now;
+
 		if (this.analyser && this.freqData && this.isPlaying()) {
 			this.analyser.getByteFrequencyData(this.freqData as any);
-			const binCount = this.freqData.length; // 128 bins (fftSize 256)
+			const binCount = this.freqData.length; // 1024 bins (fftSize 2048)
+			const sampleRate = this.audioCtx?.sampleRate ?? 48000;
+			const binHz = sampleRate / this.analyser.fftSize;
 
-			// Bass: bins 1..8 (~40Hz .. 350Hz)
+			// True sub-bass & kick punch: ~35 Hz .. 155 Hz (bins ~2..7 at 48 kHz)
+			const bassStart = Math.max(1, Math.round(35 / binHz));
+			const bassEnd = Math.min(binCount - 1, Math.max(bassStart + 2, Math.round(155 / binHz)));
 			let bassSum = 0;
-			const bassEnd = Math.min(8, binCount);
-			for (let i = 1; i <= bassEnd; i++) {
-				bassSum += this.freqData[i];
+			let bassMax = 0;
+			for (let i = bassStart; i <= bassEnd; i++) {
+				const v = this.freqData[i] / 255.0;
+				bassSum += v;
+				if (v > bassMax) bassMax = v;
 			}
-			const bass = bassSum / (bassEnd * 255.0);
+			const bassMean = bassSum / (bassEnd - bassStart + 1);
+			// Blend mean and peak bin so narrow kick fundamentals punch through cleanly
+			const rawBass = bassMean * 0.58 + bassMax * 0.42;
 
-			// Mid: bins 9..32 (~350Hz .. 1400Hz)
+			// Mid: ~180 Hz .. 1800 Hz
+			const midStart = Math.min(binCount - 1, Math.max(bassEnd + 1, Math.round(180 / binHz)));
+			const midEnd = Math.min(binCount - 1, Math.max(midStart + 1, Math.round(1800 / binHz)));
 			let midSum = 0;
-			const midEnd = Math.min(32, binCount);
-			for (let i = 9; i <= midEnd; i++) {
+			for (let i = midStart; i <= midEnd; i++) {
 				midSum += this.freqData[i];
 			}
-			const mid = midSum / ((midEnd - 8) * 255.0);
+			const mid = midSum / ((midEnd - midStart + 1) * 255.0);
 
-			// Treble: bins 33..96 (~1400Hz .. 8000Hz)
+			// Treble: ~2000 Hz .. 10000 Hz
+			const trebleStart = Math.min(binCount - 1, Math.max(midEnd + 1, Math.round(2000 / binHz)));
+			const trebleEnd = Math.min(binCount - 1, Math.max(trebleStart + 1, Math.round(10000 / binHz)));
 			let trebleSum = 0;
-			const trebleEnd = Math.min(96, binCount);
-			for (let i = 33; i <= trebleEnd; i++) {
+			for (let i = trebleStart; i <= trebleEnd; i++) {
 				trebleSum += this.freqData[i];
 			}
-			const treble = trebleSum / ((trebleEnd - 32) * 255.0);
+			const treble = trebleSum / ((trebleEnd - trebleStart + 1) * 255.0);
 
-			// Level: overall average
+			// Overall audible energy (35 Hz .. 10 kHz)
 			let totalSum = 0;
-			for (let i = 0; i < binCount; i++) {
+			const totalCount = Math.max(1, trebleEnd - bassStart + 1);
+			for (let i = bassStart; i <= trebleEnd; i++) {
 				totalSum += this.freqData[i];
 			}
-			const level = totalSum / (binCount * 255.0);
+			const level = totalSum / (totalCount * 255.0);
 
-			if (level > 0.01) {
-				return {
-					bass: Math.min(1.0, bass * 1.35),
+			if (level > 0.008 || rawBass > 0.02) {
+				// Adaptive dynamic-range tracking so mastered tracks don't flatline near 1.0
+				// and quiet Chill sections still animate crisply.
+				const avgAlpha = 1.0 - Math.exp(-dt * 2.4);
+				this.bassAvg += (rawBass - this.bassAvg) * avgAlpha;
+
+				if (rawBass < this.bassFloor) {
+					this.bassFloor += (rawBass - this.bassFloor) * (1.0 - Math.exp(-dt * 4.0));
+				} else {
+					this.bassFloor += (rawBass - this.bassFloor) * (1.0 - Math.exp(-dt * 0.45));
+				}
+
+				if (rawBass > this.bassCeil) {
+					this.bassCeil = rawBass;
+				} else {
+					this.bassCeil = Math.max(0.18, this.bassCeil + (rawBass - this.bassCeil) * (1.0 - Math.exp(-dt * 0.50)));
+				}
+
+				const dynSpan = Math.max(0.12, this.bassCeil - this.bassFloor);
+				const normBass = Math.max(0.0, Math.min(1.0, (rawBass - this.bassFloor) / dynSpan));
+				const shapedBass = Math.pow(normBass, 1.35);
+				this.bassEnvelope = Math.max(shapedBass, this.bassEnvelope * Math.exp(-dt * 9.0));
+
+				// Beat onset detection: combines positive kick excess over rolling bass average
+				// and instantaneous rising edge (positive spectral flux) for snappy beat hits.
+				const excess = Math.max(0.0, rawBass - this.bassAvg * 1.03) / Math.max(0.06, dynSpan * 0.52);
+				const rise = Math.max(0.0, rawBass - this.prevRawBass) / Math.max(0.045, dynSpan * 0.34);
+				const onset = Math.min(1.0, Math.max(excess * 1.25, rise * 0.95 + excess * 0.70));
+				this.prevRawBass = rawBass;
+
+				this.beatEnvelope *= Math.exp(-dt * 10.0);
+				if (onset > 0.14 && rawBass > 0.10) {
+					const kickStrength = Math.min(1.0, Math.pow(onset, 0.85));
+					if (kickStrength > this.beatEnvelope) {
+						this.beatEnvelope = kickStrength;
+					}
+				}
+
+				this.cachedAnalysis = {
+					bass: Math.min(1.0, this.bassEnvelope),
+					beat: Math.min(1.0, this.beatEnvelope),
 					mid: Math.min(1.0, mid * 1.45),
-					treble: Math.min(1.0, treble * 1.8),
+					treble: Math.min(1.0, treble * 1.85),
 					level: Math.min(1.0, level * 1.5)
 				};
+				return this.cachedAnalysis;
 			}
 		}
 
 		// Procedural fallback rhythm when muted, waiting for unlock, or loading
-		const now = performance.now() * 0.001;
 		const beatPhase = (now * 2.133) % 1.0; // ~128 BPM
-		const beatPulse = Math.pow(Math.max(0.0, 1.0 - beatPhase), 3.0);
+		const beatPulse = Math.pow(Math.max(0.0, 1.0 - beatPhase), 3.2);
 		const midWave = 0.35 + 0.30 * Math.sin(now * 3.7);
 		const trebleWave = 0.25 + 0.25 * Math.cos(now * 7.5);
 		const levelWave = 0.30 + 0.40 * beatPulse;
 
-		return {
-			bass: Math.min(1.0, beatPulse * 0.85 + 0.15),
+		this.cachedAnalysis = {
+			bass: Math.min(1.0, beatPulse * 0.92 + 0.08),
+			beat: Math.min(1.0, beatPulse),
 			mid: Math.min(1.0, midWave),
 			treble: Math.min(1.0, trebleWave),
 			level: Math.min(1.0, levelWave)
 		};
+		return this.cachedAnalysis;
 	}
 
 	/**
@@ -357,13 +463,15 @@ export class MusicManager {
 
 		if (this.analyser && this.freqData && this.isPlaying()) {
 			this.analyser.getByteFrequencyData(this.freqData as any);
+			const maxBin = Math.min(this.freqData.length - 1, Math.round(14000 / ((this.audioCtx?.sampleRate ?? 48000) / this.analyser.fftSize)));
+			const binSpan = Math.max(32, maxBin - 1);
 
 			for (let b = 0; b < 32; b++) {
 				const t0 = b / 32.0;
 				const t1 = (b + 1) / 32.0;
-				// Perceptual logarithmic frequency bin distribution: bins 1..126
-				const startBin = Math.max(1, Math.min(126, Math.floor(Math.pow(t0, 1.7) * 122) + 1));
-				const endBin = Math.max(startBin, Math.min(127, Math.floor(Math.pow(t1, 1.7) * 122) + 1));
+				// Perceptual logarithmic frequency bin distribution across audible range
+				const startBin = Math.max(1, Math.min(maxBin - 1, Math.floor(Math.pow(t0, 2.0) * binSpan) + 1));
+				const endBin = Math.max(startBin, Math.min(maxBin, Math.floor(Math.pow(t1, 2.0) * binSpan) + 1));
 
 				let sum = 0;
 				for (let i = startBin; i <= endBin; i++) {

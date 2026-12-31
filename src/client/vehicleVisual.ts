@@ -33,6 +33,8 @@ export interface VehicleVisualUpdateParams {
 	isRewinding?: boolean;
 	/** True while the player is actively braking/slowing down. */
 	braking?: boolean;
+	/** Local yaw angle (radians, 0 = +Z forward) pointing toward the current objective, or null if none. */
+	objectiveLocalYaw?: number | null;
 }
 
 export interface VehicleVisualInstance {

@@ -6,6 +6,7 @@ import {
 	AmbientLight,
 	Clock,
 	DirectionalLight,
+	MathUtils,
 	Quaternion,
 	Scene,
 	Vector3
@@ -70,7 +71,9 @@ import {
 	CINEMATIC_RESTORE_REACTOR_DURATION,
 	CINEMATIC_RESTORE_REACTOR_FLY_IN,
 	CITY_RESTORE_DURATION,
+	FLOOR_TRAIL_LENGTH,
 	GRID_SQUARES,
+	MAX_TRAIL_LENGTH,
 	MINIGAME_ROUND_COUNT,
 	PERIMETER_MINIGAMES,
 	POWER_COLLECTORS,
@@ -133,10 +136,16 @@ import {
 	updateForcefieldPassThroughEffect,
 	isKeyboardLockActive
 } from './renderer.js';
-import { CAMERA_MODE, CameraManager, type MinigameDroneTarget, getCameraModeName } from './cameras.js';
+import {
+	CAMERA_MODE,
+	CameraManager,
+	type MinigameDroneTarget,
+	type SeekerCameraPose,
+	getCameraModeName
+} from './cameras.js';
 import { Intro } from './intro.js';
 import { CARDINAL_DIR, VEHICLE_STATE, Vehicle } from './vehicle.js';
-import { NeonCity } from './neonCity.js';
+import { NeonCity, type GreeneryWakeSource } from './neonCity.js';
 import { FloorObjectiveArrow } from './floorObjectiveArrow.js';
 import { CreatureShow } from './creatures/creatureShow.js';
 import { SeekerFlock } from './seekerFlock.js';
@@ -259,8 +268,10 @@ export async function main(): Promise<number> {
 	const gameMenu = new GameMenu();
 	gameMenu.setMobileMode(mobileDevice);
 	gameMenu.setExternalInputAvailable(keyInput.hasExternalInputDevice());
+	gameMenu.setActiveInputMode(keyInput.getActivePromptMode(mobileDevice));
 	keyInput.setInputDeviceChangeCallback(({ hardwareKeyboard, gamepad }) => {
 		gameMenu.setExternalInputAvailable(hardwareKeyboard || gamepad);
+		gameMenu.setActiveInputMode(keyInput.getActivePromptMode(mobileDevice));
 	});
 	gameMenu.init('game-canvas', 'game-menu-overlay');
 
@@ -275,7 +286,7 @@ export async function main(): Promise<number> {
 			? localVehicle
 			: (remotePlayers.get(playerId)?.vehicleObj ?? null);
 	const seekerFlock = new SeekerFlock(scene, getRider);
-	const creatureShow = new CreatureShow(scene, getRider, (message, durationMs) => showToast(message, durationMs));
+	const creatureShow = new CreatureShow(scene, getRider);
 
 	const minigameHud = new MinigameHUD();
 	minigameHud.init('game-canvas');
@@ -300,7 +311,6 @@ export async function main(): Promise<number> {
 	sessionSummaryHud.init('canvas-container');
 
 	let currentReactorPhase: REACTOR_PHASE = REACTOR_PHASE.ELEVATED;
-	let seekerWasScared = false;
 	let currentSwitchMask = 0;
 	let currentSwitchKeys: SwitchKeyState[] = createEmptySwitchKeys();
 	const scratchTickSwitchKeys: SwitchKeyState[] = createEmptySwitchKeys();
@@ -563,13 +573,16 @@ export async function main(): Promise<number> {
 	function bindSpectateTarget(target: RemotePlayerEntry, announce = true): void {
 		const targetChanged = spectatedPlayerId !== target.playerId;
 		spectatedPlayerId = target.playerId;
+		if (targetChanged) {
+			clearToasts();
+		}
 		if (localVehicle) {
 			localVehicle.root.visible = false;
 			localVehicle.wallGroup.visible = false;
 		}
 		for (const rp of remotePlayers.values()) {
 			if (rp.state !== VEHICLE_STATE.SPECTATING) {
-				rp.vehicleObj.root.visible = rp.vehicleObj.getVehicleType() !== 'NONE';
+				rp.vehicleObj.root.visible = true;
 			}
 		}
 		if (targetChanged || vehicleCamera.getTarget() !== target.vehicleObj.getObject()) {
@@ -633,7 +646,7 @@ export async function main(): Promise<number> {
 		gameMenu.setSpectateState(false, '');
 		for (const rp of remotePlayers.values()) {
 			if (rp.state !== VEHICLE_STATE.SPECTATING) {
-				rp.vehicleObj.root.visible = rp.vehicleObj.getVehicleType() !== 'NONE';
+				rp.vehicleObj.root.visible = true;
 			}
 		}
 		if (localVehicle) {
@@ -965,16 +978,30 @@ export async function main(): Promise<number> {
 			isSpectating && spectatedPlayerId !== null ? spectatedPlayerId : netClient.getLocalPlayerId();
 		// Once every worm and creature is beaten only the spires matter
 		const seekerBlips = seekerFlock.getRadarBlips(viewPlayerId, neonCity.hasUncaughtWorms() || creatureShow.hasLiving());
-		// Without a Seeker the nearest free one comes before any worm or creature
-		const mayHunt = seekerBlips.length === 0;
-		compassHud.setPickups([
-			...neonCity.getActivePickupPlacements(viewPlayerId).map((p) => (mayHunt ? { ...p, isPrey: false } : p)),
-			...creatureShow.getObjectives(viewPlayerId).map((p) => {
-				p.isPrey = !mayHunt;
-				return p;
-			}),
-			...seekerBlips
-		]);
+		// If a Light Moth is attached and eating this vehicle's tail, lock the primary objective onto the Power Collector
+		const mothCollector = creatureShow.getMothCollectorObjective(viewPlayerId, currentMinigameRound);
+		if (mothCollector) {
+			compassHud.setPickups([
+				...neonCity.getActivePickupPlacements(viewPlayerId).map((p) => ({ ...p, isPrey: true })),
+				...creatureShow.getObjectives(viewPlayerId).map((p) => {
+					p.isPrey = true;
+					return p;
+				}),
+				...seekerBlips.map((p) => ({ ...p, isPrey: true })),
+				{ ...mothCollector, isPrey: false }
+			]);
+		} else {
+			// Without a Seeker the nearest free one comes before any worm or creature
+			const mayHunt = seekerBlips.length === 0;
+			compassHud.setPickups([
+				...neonCity.getActivePickupPlacements(viewPlayerId).map((p) => (mayHunt ? { ...p, isPrey: false } : p)),
+				...creatureShow.getObjectives(viewPlayerId).map((p) => {
+					p.isPrey = !mayHunt;
+					return p;
+				}),
+				...seekerBlips
+			]);
+		}
 		const activeObjective = isMinigamePhase(currentReactorPhase)
 			? neonCity.getActiveMinigameSpireForPlayer(viewPlayerId)
 			: neonCity.getActiveKeyForPlayer(viewPlayerId);
@@ -1101,7 +1128,7 @@ export async function main(): Promise<number> {
 			} else {
 				isSpectating = false;
 				if (localVehicle) {
-					localVehicle.root.visible = localVehicle.getVehicleType() !== 'NONE';
+					localVehicle.root.visible = true;
 					localVehicle.wallGroup.visible = true;
 					vehicleCamera.init(localVehicle.getObject(), false, localVehicle.getVehicleType());
 				}
@@ -1320,7 +1347,7 @@ export async function main(): Promise<number> {
 					stopSpectating(false, true);
 				}
 				if (p.state !== VEHICLE_STATE.SPECTATING && !isSpectating) {
-					localVehicle!.root.visible = localVehicle!.getVehicleType() !== 'NONE';
+					localVehicle!.root.visible = true;
 					localVehicle!.wallGroup.visible = true;
 					vehicleCamera.init(localVehicle!.getObject(), false, localVehicle!.getVehicleType());
 				} else {
@@ -1451,25 +1478,31 @@ export async function main(): Promise<number> {
 		onSeekerUpdate(msg: any) {
 			if (appState !== APP_STATE.IN_GAME || isLeavingMatch) return;
 			if (!isWormPhase(currentReactorPhase) || !Array.isArray(msg?.seekers)) return;
-			const localId = isSpectating ? 0 : netClient.getLocalPlayerId();
-			const hadSeeker = seekerFlock.isFollowing(localId);
 			seekerFlock.sync(msg.seekers, msg.events);
-			const hasSeeker = seekerFlock.isFollowing(localId);
-			if (hasSeeker && !hadSeeker) {
-				showToast('SEEKER JOINED: LONGER TRAIL', 2800);
-			} else if (hadSeeker && !hasSeeker) {
-				showToast(seekerWasScared ? 'A HUNTER SCARED OFF YOUR SEEKER' : 'YOUR SEEKER WANDERED OFF', 2500);
+			if (Array.isArray(msg.events)) {
+				const viewedId = isSpectating && spectatedPlayerId !== null ? spectatedPlayerId : netClient.getLocalPlayerId();
+				for (let i = 0; i < msg.events.length; i++) {
+					const ev = msg.events[i];
+					if (ev?.reason !== 'befriend') continue;
+					const sk = msg.seekers.find((s: any) => s.id === ev.seekerId);
+					const ownerId = sk?.ownerId ?? 0;
+					const ownerVehicle = ownerId > 0 ? getRider(ownerId) : null;
+					if (ownerVehicle) {
+						ownerVehicle.startSeekerLengthenCinematic();
+						if (ownerId === viewedId && !vehicleCamera.isDroneCinematicActive()) {
+							const trailPts: Vector3[] = [];
+							ownerVehicle.sampleTrailHistoryPoints(trailPts);
+							vehicleCamera.startSeekerLengthenCinematic(trailPts, MathUtils.degToRad(ownerVehicle.ry));
+						}
+					}
+				}
 			}
-			seekerWasScared = false;
 			updateCompassObjective();
 		},
 		onCreatureUpdate(msg: any) {
 			if (appState !== APP_STATE.IN_GAME || isLeavingMatch) return;
 			if (!isWormPhase(currentReactorPhase) || !Array.isArray(msg?.creatures)) return;
-			const localId = isSpectating ? 0 : netClient.getLocalPlayerId();
-			creatureShow.apply(msg.creatures, msg.removed ?? [], msg.events ?? [], localId);
-			// The Seeker's own message about it follows right after this one
-			seekerWasScared = (msg.events ?? []).some((e: any) => e.reason === 'scare' && e.playerId === localId);
+			creatureShow.apply(msg.creatures, msg.removed ?? [], msg.events ?? []);
 			updateCompassObjective();
 		},
 		onSessionSummary(msg: any) {
@@ -1572,7 +1605,7 @@ export async function main(): Promise<number> {
 							localVehicle!.root.visible = false;
 							localVehicle!.wallGroup.visible = false;
 						} else {
-							localVehicle!.root.visible = localVehicle!.getVehicleType() !== 'NONE';
+							localVehicle!.root.visible = true;
 							localVehicle!.wallGroup.visible = true;
 							vehicleCamera.init(localVehicle!.getObject(), false, localVehicle!.getVehicleType());
 						}
@@ -1772,7 +1805,7 @@ export async function main(): Promise<number> {
 				const worldZ = view.getFloat32(pOff + 18, true);
 				const score = view.getUint32(pOff + 26, true);
 				const dist = view.getFloat64(pOff + 30, true);
-				const trailTarget = view.getUint8(pOff + 38) * GRID_SPACING;
+				const trailTarget = view.getUint8(pOff + 38) * 0.5;
 
 				if (playerId === localId) {
 					if (localPlayerScore !== score) {
@@ -1826,6 +1859,8 @@ export async function main(): Promise<number> {
 			if (appState !== APP_STATE.IN_GAME || isLeavingMatch) return;
 			const localId = netClient.getLocalPlayerId();
 			const isLocal = msg.playerId === localId;
+			const isViewed =
+				isSpectating && spectatedPlayerId !== null ? msg.playerId === spectatedPlayerId : isLocal;
 			if (isLocal) {
 				localPlayerScore = typeof msg.totalScore === 'number' ? msg.totalScore : localPlayerScore + msg.points;
 			} else {
@@ -1837,15 +1872,15 @@ export async function main(): Promise<number> {
 			updateScoreboard();
 
 			const streakTier = typeof msg.streakTier === 'number' && msg.streakTier > 1 ? msg.streakTier : 1;
-			if (isLocal && msg.description !== 'TRAIL LENGTH') {
-				// Local player: chime for every point award except trail length
+			if (isViewed && msg.description !== 'TRAIL LENGTH') {
+				// Active player (local or currently spectated): chime for every point award except trail length
 				if (streakTier > 1) {
 					soundFX.pickupStreak(streakTier, null);
 				} else {
 					soundFX.pickup(null);
 				}
-			} else if (!isLocal && (msg.broadcastToast || (typeof msg.description === 'string' && (msg.description.includes('PICKUP') || msg.description.includes('SPIRE') || msg.description.includes('MAGNETIC') || msg.description.includes('KEY') || msg.description.includes('unlocked'))))) {
-				// Remote player's pickup is heard spatially at their vehicle
+			} else if (!isViewed && (msg.broadcastToast || (typeof msg.description === 'string' && (msg.description.includes('PICKUP') || msg.description.includes('SPIRE') || msg.description.includes('MAGNETIC') || msg.description.includes('KEY') || msg.description.includes('unlocked'))))) {
+				// Other remote player's pickup is heard spatially at their vehicle
 				const entry = remotePlayers.get(msg.playerId);
 				const pos = entry ? entry.vehicleObj.position : null;
 				if (streakTier > 1) {
@@ -1855,8 +1890,8 @@ export async function main(): Promise<number> {
 				}
 			}
 
-			// Suppress toasts for other players (except broadcast toasts like key unlocks) and trail length points
-			if (msg.description === 'TRAIL LENGTH' || (!isLocal && !msg.broadcastToast)) {
+			// Suppress toasts for non-viewed players (except broadcast toasts like key unlocks) and trail length points
+			if (msg.description === 'TRAIL LENGTH' || (!isViewed && !msg.broadcastToast)) {
 				return;
 			}
 
@@ -1884,7 +1919,7 @@ export async function main(): Promise<number> {
 				localVehicle.root.visible = false;
 				localVehicle.wallGroup.visible = false;
 			}
-			gameMenu.open();
+			gameMenu.open(true);
 		},
 		onConnect() {
 			setServerDisconnectVisible(false);
@@ -2341,6 +2376,17 @@ export async function main(): Promise<number> {
 	const camDirVec = new Vector3();
 	const losCutoutTargetVec = new Vector3();
 	const listenerPosVec = new Vector3();
+	const scratchSeekerPose: SeekerCameraPose = {
+		position: new Vector3(),
+		velocity: new Vector3(),
+		yaw: 0,
+		pitch: 0,
+		bank: 0,
+		gap: 8,
+		lateral: 0
+	};
+	const greeneryWakeSources: GreeneryWakeSource[] = [];
+	const scratchWakeFwd = new Vector3();
 	const listenerFwdVec = new Vector3();
 	const listenerUpVec = new Vector3();
 	const listenerQuat = new Quaternion();
@@ -2462,6 +2508,7 @@ export async function main(): Promise<number> {
 
 				// Update menu if open (non-blocking: game continues running)
 				if (gameMenu.isOpen()) {
+					gameMenu.setActiveInputMode(keyInput.getActivePromptMode(mobileDevice));
 					gameMenu.update(keyInput);
 				}
 			}
@@ -2562,7 +2609,10 @@ export async function main(): Promise<number> {
 				return;
 			}
 
-			neonCity.update(simDt, vehicleCamera.getActiveCamera());
+			const activeNeonViewerPos = (
+				isSpectating && spectatedPlayerId !== null ? remotePlayers.get(spectatedPlayerId)?.vehicleObj : localVehicle
+			)?.position;
+			neonCity.update(simDt, vehicleCamera.getActiveCamera(), activeNeonViewerPos);
 			const curMagSpawned = neonCity.getSpawnedMagneticCount();
 			if (
 				(currentReactorPhase === REACTOR_PHASE.RESTORING_CITY || currentReactorPhase === REACTOR_PHASE.RESTORE_REACTOR_CINEMATIC) &&
@@ -2808,6 +2858,37 @@ export async function main(): Promise<number> {
 				entry.vehicleObj.update(renderTick, simDt);
 			}
 
+			// Push active driving/rewinding vehicles into the greenery aerodynamic wake simulation
+			let wakeCount = 0;
+			const pushVehicleWake = (v: Vehicle): void => {
+				if (v.state !== VEHICLE_STATE.DRIVING && v.state !== VEHICLE_STATE.REWINDING) return;
+				const spd = Math.abs(v.speed);
+				if (spd < 1.5) return;
+				const sign = v.state === VEHICLE_STATE.REWINDING ? -1.0 : 1.0;
+				scratchWakeFwd.set(0, 0, sign).applyQuaternion(v.getObject().quaternion);
+				const horiz = Math.hypot(scratchWakeFwd.x, scratchWakeFwd.z);
+				if (horiz < 1e-4) return;
+				const invH = spd / horiz;
+				let slot = greeneryWakeSources[wakeCount];
+				if (!slot) {
+					slot = { x: 0, y: 0, z: 0, vx: 0, vz: 0 };
+					greeneryWakeSources[wakeCount] = slot;
+				}
+				slot.x = v.position.x;
+				slot.y = v.position.y;
+				slot.z = v.position.z;
+				slot.vx = scratchWakeFwd.x * invH;
+				slot.vz = scratchWakeFwd.z * invH;
+				wakeCount++;
+			};
+			if (!isSpectating && localVehicle) {
+				pushVehicleWake(localVehicle);
+			}
+			for (const entry of remotePlayers.values()) {
+				pushVehicleWake(entry.vehicleObj);
+			}
+			neonCity.updateGreeneryWake(simDt, greeneryWakeSources, wakeCount);
+
 			// Keep parked vehicles 100% solid & visible while smoothly fading & clearing trails for early finishers and round outro
 			const updateParkedTrailFade = (v: Vehicle): void => {
 				if (v.state === VEHICLE_STATE.SPECTATING) return;
@@ -3026,20 +3107,31 @@ export async function main(): Promise<number> {
 			);
 			vehicleCamera.setTarget(activeViewVehicle.getObject(), activeViewVehicle.getVehicleType(), false);
 			vehicleCamera.setAspect(getAspect());
+			const hasFollowingSeeker = seekerFlock.getFollowingSeekerPose(activeViewPlayerId, scratchSeekerPose);
+			vehicleCamera.setSeekerPose(hasFollowingSeeker ? scratchSeekerPose : null);
 			const activeViewSpeed =
 				activeViewVehicle.state === VEHICLE_STATE.DRIVING ||
 				activeViewVehicle.state === VEHICLE_STATE.REWINDING
 					? Math.abs(activeViewVehicle.speed)
 					: 0.0;
+			if (vehicleCamera.isSeekerLengthenCinematicActive()) {
+				if (activeViewVehicle.state !== VEHICLE_STATE.DRIVING) {
+					vehicleCamera.cancelSeekerLengthenCinematic(true);
+				} else {
+					vehicleCamera.syncSeekerLengthenCinematic(activeViewVehicle.getSeekerCinematicElapsedSec());
+				}
+			}
+			const cameraLockedByCinematic = isDroneCinematic || vehicleCamera.isSeekerLengthenCinematicActive();
 			vehicleCamera.animate(
-				!isDroneCinematic && !gameMenu.isOpen() && !chatTyping && keyInput.toggled(DIK_COMMA),
-				!isDroneCinematic && !gameMenu.isOpen() && !chatTyping && keyInput.toggled(DIK_PERIOD),
+				!cameraLockedByCinematic && !gameMenu.isOpen() && !chatTyping && keyInput.toggled(DIK_COMMA),
+				!cameraLockedByCinematic && !gameMenu.isOpen() && !chatTyping && keyInput.toggled(DIK_PERIOD),
 				dt,
 				!isSpectating && activeViewVehicle.state === VEHICLE_STATE.MATERIALIZING,
 				activeViewVehicle.materializeFraction,
 				activeViewVehicle.getVehicleType(),
 				activeViewSpeed
 			);
+			seekerFlock.setHiddenPovPlayerId(vehicleCamera.isInsideSeekerPov() ? activeViewPlayerId : 0);
 
 			const localPlayerIdForHud = netClient.getLocalPlayerId();
 			let keysTotal = 0;
@@ -3066,6 +3158,16 @@ export async function main(): Promise<number> {
 				? neonCity.getWormStats()
 				: null;
 
+			const mothDrainFrac =
+				isWormPhase(currentReactorPhase) && creatureShow.isMothAttachedTo(activeViewPlayerId)
+					? MathUtils.clamp(
+							(activeViewVehicle.getTrailLengthLimit() - FLOOR_TRAIL_LENGTH) /
+								(MAX_TRAIL_LENGTH - FLOOR_TRAIL_LENGTH),
+							0,
+							1
+						)
+					: null;
+
 			minigameHud.syncState({
 				visible: !isSessionSummary && !portraitPaused,
 				phase: currentReactorPhase,
@@ -3087,7 +3189,8 @@ export async function main(): Promise<number> {
 				wormsTotal: hudWormStats ? hudWormStats.total : 0,
 				wormsActiveCount: hudWormStats ? hudWormStats.activeWormCount : 0,
 				wormsSpireCount: hudWormStats ? hudWormStats.activeSpireCount : 0,
-				wormsHint: creatureShow.getUrgentHint(localPlayerIdForHud) || compassHud.getObjectiveHint()
+				wormsHint: creatureShow.getUrgentHint(activeViewPlayerId) || compassHud.getObjectiveHint(),
+				mothDrainFrac
 			});
 			const activePromptMode = keyInput.getActivePromptMode(mobileDevice);
 
@@ -3237,12 +3340,49 @@ export async function main(): Promise<number> {
 				dt
 			);
 
-			// When faded out after mini-game, spectating, or vehicle type is NONE, do not render the vehicle
+			// Feed resolved objective yaw to active vehicle (e.g. Rover top turret) and remote Rovers
+			activeViewVehicle.setObjectiveWorldYaw(
+				objTarget.visible && objTarget.dist > 1e-4 ? Math.atan2(objTarget.dx, objTarget.dz) : null
+			);
+			for (const entry of remotePlayers.values()) {
+				const rv = entry.vehicleObj;
+				if (rv === activeViewVehicle || rv.getVehicleType() !== 'ROVER') continue;
+				const personalObj = isMinigamePhase(currentReactorPhase)
+					? neonCity.getActiveMinigameSpireForPlayer(entry.playerId)
+					: neonCity.getActiveKeyForPlayer(entry.playerId);
+				const mothCollector = creatureShow.getMothCollectorObjective(entry.playerId, currentMinigameRound);
+				if (personalObj) {
+					rv.setObjectiveWorldYaw(
+						Math.atan2(personalObj.worldX - rv.position.x, personalObj.worldZ - rv.position.z)
+					);
+				} else if (mothCollector) {
+					rv.setObjectiveWorldYaw(
+						Math.atan2(mothCollector.worldX - rv.position.x, mothCollector.worldZ - rv.position.z)
+					);
+				} else {
+					let bestD2 = Infinity;
+					let bestYaw: number | null = null;
+					const consider = (tx: number, tz: number): void => {
+						const dx = tx - rv.position.x;
+						const dz = tz - rv.position.z;
+						const d2 = dx * dx + dz * dz;
+						if (d2 > 1e-4 && d2 < bestD2) {
+							bestD2 = d2;
+							bestYaw = Math.atan2(dx, dz);
+						}
+					};
+					for (const p of neonCity.getActivePickupPlacements(entry.playerId)) consider(p.worldX, p.worldZ);
+					for (const c of creatureShow.getObjectives(entry.playerId)) consider(c.worldX, c.worldZ);
+					rv.setObjectiveWorldYaw(bestYaw);
+				}
+			}
+
+			// When faded out after mini-game or spectating, do not render the vehicle
 			if (isSpectating || localVehicle!.state === VEHICLE_STATE.SPECTATING || localVehicle!.getFadeAlpha() <= 0.01) {
 				localVehicle!.root.visible = false;
 				localVehicle!.wallGroup.visible = false;
 			} else {
-				localVehicle!.root.visible = localVehicle!.getVehicleType() !== 'NONE';
+				localVehicle!.root.visible = true;
 			}
 			for (const entry of remotePlayers.values()) {
 				const rv = entry.vehicleObj;
@@ -3250,7 +3390,7 @@ export async function main(): Promise<number> {
 					rv.root.visible = false;
 					rv.wallGroup.visible = false;
 				} else {
-					rv.root.visible = rv.getVehicleType() !== 'NONE';
+					rv.root.visible = true;
 				}
 			}
 
@@ -3316,10 +3456,18 @@ export async function main(): Promise<number> {
 					cutoutTargetZ = losCutoutTargetVec.z;
 					cutoutOptions = droneCutout;
 				}
+			} else if (vehicleCamera.isSeekerLengthenCinematicActive()) {
+				const seekerCutout = vehicleCamera.getSeekerCinematicLosCutoutTarget(losCutoutTargetVec);
+				if (seekerCutout.active) {
+					cutoutEnabled = true;
+					cutoutTargetX = losCutoutTargetVec.x;
+					cutoutTargetY = losCutoutTargetVec.y;
+					cutoutTargetZ = losCutoutTargetVec.z;
+					cutoutOptions = seekerCutout;
+				}
 			} else {
 				cutoutEnabled =
 					!isSessionSummary &&
-					vehicleCamera.getCameraMode() !== CAMERA_MODE.CITY_VIEW &&
 					activeViewVehicle.state !== VEHICLE_STATE.SPECTATING &&
 					activeViewVehicle.getFadeAlpha() > 0.01;
 			}

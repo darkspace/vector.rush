@@ -2742,8 +2742,8 @@ export class BotAIController {
 
 	/** Half the perimeter (in cells) of the largest loop this rider can close with the trail it has. */
 	private getLoopLimit(gs: GridVehicleState): number {
-		const cells = gs.getTrailTarget() / GRID_SPACING;
-		return cells >= 20 ? 9 : cells >= 17 ? 8 : cells >= 14 ? 6 : 5;
+		const cells = Math.floor(gs.getTrailTarget() / GRID_SPACING);
+		return cells >= 20 ? 9 : cells >= 17 ? 8 : cells >= 14 ? 6 : cells >= 10 ? 5 : cells >= 8 ? 4 : 0;
 	}
 
 	public getOtherHuntClaims(session: BotReadOnlySession, selfPlayerId: number): ReadonlyMap<number, number> {
@@ -2870,16 +2870,17 @@ export class BotAIController {
 			seekers.length === 0 ||
 			mem.lassoTargetId >= 0 ||
 			seekers.some((s) => s.ownerId === player.playerId) ||
-			// The Hunters of round 3 only chase a Seeker off again, and nothing there needs a long trail
-			session.minigameRound === 2 ||
+			// In round 3, only grab a Seeker until we have a >=40u trail (needed to loop frozen Jellyfish)
+			(session.minigameRound === 2 && player.gridState.trailLengthLimit >= 40.0) ||
 			!worms.some((w) => w.state === 'falling' || w.state === 'active' || w.state === 'held');
 		if (busy) {
 			mem.targetSeekerId = -1;
 			mem.seekerSteps = 0;
 			return null;
 		}
+		const needsSeekerForLoop = this.getLoopLimit(player.gridState) < 4;
 		mem.seekerSteps++;
-		if (mem.seekerSteps > SEEKER_CHASE_MAX_STEPS) {
+		if (!needsSeekerForLoop && mem.seekerSteps > SEEKER_CHASE_MAX_STEPS) {
 			mem.targetSeekerId = -1;
 			if (mem.seekerSteps < SEEKER_CHASE_MAX_STEPS + SEEKER_CHASE_REST_STEPS) return null;
 			mem.seekerSteps = 1;

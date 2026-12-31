@@ -6,6 +6,7 @@ once cut in two both halves carry on as visuals of their own.
 
 import {
 	BufferAttribute,
+	BufferGeometry,
 	DynamicDrawUsage,
 	Euler,
 	Group,
@@ -14,10 +15,11 @@ import {
 	type Material,
 	MathUtils,
 	Matrix4,
-	type Mesh,
+	Mesh,
+	type MeshBasicMaterial,
 	Vector3
 } from 'three';
-import { CREATURE_BEATEN_SEC, type CentipedeState } from '../../shared/creatureDefs.js';
+import { CREATURE_BEATEN_SEC, type CentipedeState, isOnCentipedeWeakSide } from '../../shared/creatureDefs.js';
 import { gridToWorld } from '../../shared/gridDefs.js';
 import { getGltf } from '../assetLoader.js';
 import {
@@ -25,15 +27,24 @@ import {
 	CreatureVisual,
 	createBlip,
 	createCreatureMaterial,
+	createFloorMaterial,
+	distanceToRectXZ,
 	DROP_HEIGHT,
 	ease,
-	LandingMarker
+	FloorLoopRect,
+	LandingMarker,
+	LOOP_HINT_DISTANCE
 } from './creatureRig.js';
 
 const MAX_SEGMENTS = 120;
 const SEGMENT_SPACING = 1.6;
 const RIDE_HEIGHT = 0.95; // Of a segment's middle; its feet reach 0.86 below that
 const CELL = 5.0;
+const FLANK_INNER = 2.4;
+const FLANK_OUTER = 7.6;
+const FLANK_START_SEG = 7; // Spans the cuttable middle cells along the rendered body
+const FLANK_END_SEG = 17;
+const FLANK_SAMPLES = FLANK_END_SEG - FLANK_START_SEG + 1;
 
 const _m = new Matrix4();
 const _local = new Matrix4();
@@ -142,15 +153,41 @@ export class CentipedeParts {
 export class CentipedeVisual extends CreatureVisual<CentipedeState> {
 	public readonly kind = 'centipede';
 	private readonly marker = new LandingMarker(0xff8a1e);
+	private readonly loopRect = new FloorLoopRect(0xff6a2a);
+	private readonly flankMesh: Mesh;
+	private readonly flankMat: MeshBasicMaterial;
+	private readonly flankPositions = new Float32Array(2 * FLANK_SAMPLES * 2 * 3);
+	private readonly flankSideX = new Float32Array(FLANK_SAMPLES);
+	private readonly flankSideZ = new Float32Array(FLANK_SAMPLES);
+	private readonly flankBend = new Float32Array(FLANK_SAMPLES);
 	private readonly points: Vector3[] = [];
 	private travel = 0; // Distance crawled, drives the legs
 	private pace = 0;
 	private ice = 0;
 	private reel = 0; // Fresh from being cut: 1..0
+	private exposed = 0;
 
 	constructor(private readonly parts: CentipedeParts) {
 		super();
-		this.object.add(this.marker.mesh);
+		this.flankMat = createFloorMaterial(0xff6a2a);
+		const indices: number[] = [];
+		for (let side = 0; side < 2; side++) {
+			for (let k = 0; k < FLANK_SAMPLES - 1; k++) {
+				const base = (side * FLANK_SAMPLES + k) * 2;
+				indices.push(base, base + 1, base + 2, base + 1, base + 3, base + 2);
+			}
+		}
+		const geom = new BufferGeometry();
+		const posAttr = new BufferAttribute(this.flankPositions, 3);
+		posAttr.setUsage(DynamicDrawUsage);
+		geom.setAttribute('position', posAttr);
+		geom.setIndex(indices);
+		this.flankMesh = new Mesh(geom, this.flankMat);
+		this.flankMesh.position.y = 0.1;
+		this.flankMesh.renderOrder = 3;
+		this.flankMesh.frustumCulled = false;
+		this.flankMesh.visible = false;
+		this.object.add(this.marker.mesh, this.flankMesh, this.loopRect.mesh);
 		this.blips.push(createBlip(0xff8a1e));
 	}
 
@@ -161,6 +198,10 @@ export class CentipedeVisual extends CreatureVisual<CentipedeState> {
 		this.pace = 0;
 		this.ice = 0;
 		this.reel = state.part === 'rear' ? 1 : 0;
+		this.exposed = 0;
+		this.flankMat.opacity = 0;
+		this.flankMesh.visible = false;
+		this.loopRect.reset();
 	}
 
 	public override sync(state: CentipedeState): void {
@@ -209,12 +250,16 @@ export class CentipedeVisual extends CreatureVisual<CentipedeState> {
 			midX,
 			midZ,
 			s.part === 'whole'
-				? 'JUMP OVER THE CENTIPEDE TO CUT IT IN TWO'
+				? 'HIT THE CENTIPEDE FROM THE SIDE TO CUT IT'
 				: s.frozenSec > 0
 					? 'LOOP THE FROZEN HALF AGAIN'
 					: 'LOOP A CENTIPEDE HALF TO FREEZE IT'
 		);
-		if (s.ageSec < s.delaySec) return;
+		if (s.ageSec < s.delaySec) {
+			this.flankMesh.visible = false;
+			this.loopRect.reset();
+			return;
+		}
 
 		const frozen = s.frozenSec > 0;
 		if (frozen) s.frozenSec = Math.max(0.01, s.frozenSec - dt);
@@ -309,6 +354,119 @@ export class CentipedeVisual extends CreatureVisual<CentipedeState> {
 			}
 			if (headHere) this.addHead(ctx, ice, white);
 		}
+
+		const flank =
+			s.part === 'whole' &&
+			arrival >= 1 &&
+			s.beatenSec < 0 &&
+			ctx.viewer !== null &&
+			isOnCentipedeWeakSide(s, ctx.viewer.position.x, ctx.viewer.position.z);
+		this.exposed = MathUtils.damp(this.exposed, flank ? 1 : 0, 10, dt);
+		let hint = 0;
+		if (s.part === 'whole' && arrival >= 1 && s.beatenSec < 0 && ctx.viewer) {
+			const d = Math.hypot(ctx.viewer.position.x - midX, ctx.viewer.position.z - midZ);
+			hint = (0.13 + 0.05 * Math.sin(ctx.time * 5) + 0.25 * this.exposed) * (1 - MathUtils.smoothstep(d, 45, 75));
+		}
+		this.flankMat.opacity = MathUtils.damp(this.flankMat.opacity, hint, 8, dt);
+		this.flankMesh.visible = s.part === 'whole' && this.flankMat.opacity > 0.01 && count > FLANK_END_SEG + 1;
+		if (this.flankMesh.visible) this.updateFlankMesh();
+
+		if (s.part !== 'whole' && arrival >= 1 && s.cells.length >= 2) {
+			if (s.beatenSec >= 0) {
+				this.loopRect.fadeOut(dt);
+			} else {
+				let minGX = s.cells[0];
+				let maxGX = minGX;
+				let minGZ = s.cells[1];
+				let maxGZ = minGZ;
+				for (let i = 2; i < s.cells.length; i += 2) {
+					const gx = s.cells[i];
+					const gz = s.cells[i + 1];
+					if (gx < minGX) minGX = gx;
+					if (gx > maxGX) maxGX = gx;
+					if (gz < minGZ) minGZ = gz;
+					if (gz > maxGZ) maxGZ = gz;
+				}
+				const minX = gridToWorld(minGX - 1);
+				const maxX = gridToWorld(maxGX + 1);
+				const minZ = gridToWorld(minGZ - 1);
+				const maxZ = gridToWorld(maxGZ + 1);
+				let loopOpacity = 0;
+				if (ctx.viewer) {
+					const d = distanceToRectXZ(ctx.viewer.position.x, ctx.viewer.position.z, minX, maxX, minZ, maxZ);
+					loopOpacity = frozen
+						? (0.48 + 0.22 * Math.sin(ctx.time * 5.2 + s.id)) * (1 - MathUtils.smoothstep(d, 60, 105))
+						: (0.34 + 0.16 * Math.sin(ctx.time * 4 + s.id)) *
+							(1 - MathUtils.smoothstep(d, LOOP_HINT_DISTANCE * 0.6, LOOP_HINT_DISTANCE));
+				}
+				this.loopRect.update(minX, maxX, minZ, maxZ, loopOpacity, dt);
+			}
+		} else {
+			this.loopRect.reset();
+		}
+	}
+
+	/** Places the two floor weak-spot bands along both sides of the cuttable middle segments. */
+	private updateFlankMesh(): void {
+		for (let k = 0; k < FLANK_SAMPLES; k++) {
+			const seg = FLANK_START_SEG + k;
+			const at = this.points[seg];
+			const ahead = this.points[seg - 1];
+			const behind = this.points[seg + 1];
+			let fx = ahead.x - behind.x;
+			let fz = ahead.z - behind.z;
+			const fLen = Math.hypot(fx, fz);
+			if (fLen < 1e-6) {
+				fx = 0;
+				fz = 1;
+			} else {
+				fx /= fLen;
+				fz /= fLen;
+			}
+			// +side is (0, 1, 0) x fwd = (fz, 0, -fx)
+			const sx = fz;
+			const sz = -fx;
+			this.flankSideX[k] = sx;
+			this.flankSideZ[k] = sz;
+			let d1x = ahead.x - at.x;
+			let d1z = ahead.z - at.z;
+			const l1 = Math.hypot(d1x, d1z);
+			if (l1 > 1e-6) {
+				d1x /= l1;
+				d1z /= l1;
+			}
+			let d2x = at.x - behind.x;
+			let d2z = at.z - behind.z;
+			const l2 = Math.hypot(d2x, d2z);
+			if (l2 > 1e-6) {
+				d2x /= l2;
+				d2z /= l2;
+			}
+			// Positive when +side lies on the concave inside of a bend
+			this.flankBend[k] = (d1x - d2x) * sx + (d1z - d2z) * sz;
+		}
+		for (let side = 0; side < 2; side++) {
+			const sgn = side === 0 ? 1 : -1;
+			for (let k = 0; k < FLANK_SAMPLES; k++) {
+				const at = this.points[FLANK_START_SEG + k];
+				const sx = this.flankSideX[k] * sgn;
+				const sz = this.flankSideZ[k] * sgn;
+				let inward = 0;
+				for (let j = Math.max(0, k - 1); j <= Math.min(FLANK_SAMPLES - 1, k + 1); j++) {
+					const b = this.flankBend[j] * sgn;
+					if (b > inward) inward = b;
+				}
+				const outer = inward > 1e-3 ? Math.min(FLANK_OUTER, Math.max(FLANK_INNER + 0.6, (SEGMENT_SPACING / inward) * 0.8)) : FLANK_OUTER;
+				const off = (side * FLANK_SAMPLES + k) * 6;
+				this.flankPositions[off] = at.x + sx * FLANK_INNER;
+				this.flankPositions[off + 1] = 0;
+				this.flankPositions[off + 2] = at.z + sz * FLANK_INNER;
+				this.flankPositions[off + 3] = at.x + sx * outer;
+				this.flankPositions[off + 4] = 0;
+				this.flankPositions[off + 5] = at.z + sz * outer;
+			}
+		}
+		this.flankMesh.geometry.attributes.position.needsUpdate = true;
 	}
 
 	private addHead(ctx: CreatureContext, ice: number, white: number): void {

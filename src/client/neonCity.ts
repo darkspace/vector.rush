@@ -56,6 +56,7 @@ import {
 	WebGLRenderTarget
 } from 'three';
 import { cloneGltfScene } from './assetLoader.js';
+import { distanceToRectXZ, FloorLoopRect, LOOP_HINT_DISTANCE } from './creatures/creatureRig.js';
 import {
 	FAR_FOG_END,
 	FAR_FOG_MAX_CAM_Y,
@@ -221,9 +222,10 @@ import {
 	isBirthdayEasterEggEnabled
 } from './birthdayDecor.js';
 import { Centerpieces } from './centerpieces.js';
-import { Greenery } from './greenery.js';
+import { Greenery, type GreeneryWakeSource } from './greenery.js';
+export type { GreeneryWakeSource };
 import type { ActiveKeyCompassInfo } from './hudOverlay.js';
-import { CITY_VIEW_CAM_ALTITUDE, PERSP_FAR } from './cameras.js';
+import { PERSP_FAR } from './cameras.js';
 import { soundFX } from './soundFX.js';
 
 const _spireAudioPos = { x: 0, y: 0, z: 0 };
@@ -628,6 +630,7 @@ interface GridWormVisual {
 	ringMats: MeshStandardMaterial[];
 	targetRing: Mesh;
 	targetRingMat: MeshBasicMaterial;
+	loopRect: FloorLoopRect;
 	lastDirX: number;
 	lastDirZ: number;
 }
@@ -4627,8 +4630,11 @@ export class NeonCity {
 			targetRing.visible = false;
 			targetRing.renderOrder = 3;
 
+			const loopRect = new FloorLoopRect(0xff6a2a);
+
 			this.wormsGroup.add(root);
 			this.wormsGroup.add(targetRing);
+			this.wormsGroup.add(loopRect.mesh);
 
 			this.wormVisuals.push({
 				id: i,
@@ -4638,6 +4644,7 @@ export class NeonCity {
 				ringMats,
 				targetRing,
 				targetRingMat,
+				loopRect,
 				lastDirX: 1.0,
 				lastDirZ: 0.0
 			});
@@ -4722,12 +4729,17 @@ export class NeonCity {
 		}
 	}
 
-	private updateGridWorms(frameTime: number): void {
+	private updateGridWorms(frameTime: number, viewerPos?: Vector3): void {
 		if (!this.wormsGroup || this.wormVisuals.length === 0) return;
 
 		const inWormPhase = this.reactorPhase === REACTOR_PHASE.WORM_ROUND_ACTIVE && this.worms.length > 0;
 		this.wormsGroup.visible = inWormPhase;
-		if (!inWormPhase) return;
+		if (!inWormPhase) {
+			for (let i = 0; i < this.wormVisuals.length; i++) {
+				this.wormVisuals[i].loopRect.reset();
+			}
+			return;
+		}
 
 		const byId = new Array<GridWormState | undefined>(MAX_ROUND_SPIRES);
 		for (let i = 0; i < this.worms.length; i++) {
@@ -4749,6 +4761,7 @@ export class NeonCity {
 			if (!w || w.round !== 0 || w.state === 'spire' || w.state === 'collected') {
 				vis.root.visible = false;
 				vis.targetRing.visible = false;
+				vis.loopRect.reset();
 				continue;
 			}
 
@@ -4758,6 +4771,7 @@ export class NeonCity {
 			const prevZ = gridToWorld(w.prevGZ);
 
 			if (w.state === 'falling') {
+				vis.loopRect.reset();
 				w.fallElapsedSec += frameTime;
 				const dropSec = w.fallElapsedSec - w.fallDelaySec;
 				const pulse = 0.55 + 0.45 * Math.sin(this.uTime * 8.5 + w.id * 1.1);
@@ -4858,8 +4872,22 @@ export class NeonCity {
 
 				this.poseWormOnBezier(vis, _wormP0, _wormC0, _wormC1, _wormP1, vis.lastDirX, vis.lastDirZ);
 				this.setWormMaterialGlow(vis, 0.0);
+
+				const minX = gridToWorld(Math.min(w.gx, w.prevGX) - 1);
+				const maxX = gridToWorld(Math.max(w.gx, w.prevGX) + 1);
+				const minZ = gridToWorld(Math.min(w.gz, w.prevGZ) - 1);
+				const maxZ = gridToWorld(Math.max(w.gz, w.prevGZ) + 1);
+				let loopOpacity = 0;
+				if (viewerPos) {
+					const d = distanceToRectXZ(viewerPos.x, viewerPos.z, minX, maxX, minZ, maxZ);
+					loopOpacity =
+						(0.34 + 0.16 * Math.sin(this.uTime * 4 + w.id)) *
+						(1 - MathUtils.smoothstep(d, LOOP_HINT_DISTANCE * 0.6, LOOP_HINT_DISTANCE));
+				}
+				vis.loopRect.update(minX, maxX, minZ, maxZ, loopOpacity, frameTime);
 			} else if (w.state === 'transforming') {
 				vis.targetRing.visible = false;
+				vis.loopRect.fadeOut(frameTime);
 				vis.root.visible = true;
 				const tu = MathUtils.clamp(w.transformElapsedSec / WORM_TRANSFORM_DURATION_SEC, 0.0, 1.0);
 				const standU = MathUtils.clamp(tu / 0.56, 0.0, 1.0);
@@ -5771,7 +5799,7 @@ export class NeonCity {
 	// Frame Animation Update
 	// --------------------------------------------------------------------------------
 	/** `viewCamera` decides which plants are drawn. */
-	public update(frameTime: number, viewCamera?: Camera): void {
+	public update(frameTime: number, viewCamera?: Camera, viewerPos?: Vector3): void {
 		this.uTime += frameTime;
 		if (viewCamera) this.viewCamera = viewCamera;
 
@@ -5886,7 +5914,7 @@ export class NeonCity {
 		// Animate 4 Center Court white spires + 4 colored mini-game objective spires + Grid Worms
 		this.updatePickupDynamicMatrices(frameTime);
 		this.updateMinigameSpireMatrices(frameTime);
-		this.updateGridWorms(frameTime);
+		this.updateGridWorms(frameTime, viewerPos ?? this.viewCamera?.position);
 
 		// Animate magnetic obstacle pickups (hover bobbing, gimbal rings, skyward launch)
 		this.updateObstaclePickupMatrices(frameTime);
@@ -8393,6 +8421,7 @@ export class NeonCity {
 			for (let i = 0; i < this.wormVisuals.length; i++) {
 				this.wormVisuals[i].root.visible = false;
 				this.wormVisuals[i].targetRing.visible = false;
+				this.wormVisuals[i].loopRect.reset();
 			}
 			for (let i = 0; i < this.spireRiseRings.length; i++) {
 				this.updateSpireRiseRings(this.spireRiseRings[i], undefined);
@@ -8493,6 +8522,21 @@ export class NeonCity {
 		if (this.cylBuildingShaderMat?.uniforms?.uReflectionsEnabled) {
 			this.cylBuildingShaderMat.uniforms.uReflectionsEnabled.value = val;
 		}
+	}
+
+	/** Applies moving vehicles' air-displacement wake to nearby greenery. */
+	public updateGreeneryWake(dt: number, sources: readonly GreeneryWakeSource[], count = sources.length): void {
+		this.greenery?.updateWake(dt, sources, count);
+	}
+
+	/** Diagnostic helper for inspecting greenery wake activity. */
+	public getGreeneryWakeStats(): { totalPlants: number; activeCount: number; maxBend: number } | null {
+		return this.greenery ? this.greenery.getWakeDebugStats() : null;
+	}
+
+	/** Diagnostic helper returning the nearest greenery plant's bend to (x, z). */
+	public getGreeneryPlantBendNear(x: number, z: number): { dist: number; bendX: number; bendZ: number; bend: number; species: string } | null {
+		return this.greenery ? this.greenery.getPlantBendNear(x, z) : null;
 	}
 
 	// --------------------------------------------------------------------------------

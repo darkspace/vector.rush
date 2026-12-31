@@ -6,6 +6,7 @@ that the general path search of botAI.ts knows nothing about.
 
 import {
 	angleDelta,
+	CENTIPEDE_MIN_HALF_CELLS,
 	type CentipedeState,
 	CRAB_BACK_ANGLE,
 	type CrabState,
@@ -13,15 +14,18 @@ import {
 	getJellyHeight,
 	glideX,
 	glideZ,
+	hasCentipedeCell,
 	isCreatureDown,
 	JELLY_POP_MAX_Y,
 	JELLY_POP_RADIUS,
 	type JellyState,
+	MAX_MOTHS_PER_RIDER,
 	MOTH_COLLECTOR_RADIUS
 } from '../shared/creatureDefs.js';
 import {
 	applyTurn,
 	CARDINAL_DIR,
+	FLOOR_TRAIL_LENGTH,
 	GRID_SPACING,
 	gridToWorld,
 	JUMP_LANDING_INTERVAL,
@@ -114,6 +118,10 @@ export function getCreatureLassoTargets(session: BotReadOnlySession, reservation
 			const box = { x0: Math.min(...xs), x1: Math.max(...xs), z0: Math.min(...zs), z1: Math.max(...zs) };
 			const wait = c.frozenSec > 0 && (session.isCreatureLoopStillClosed?.(c.id) ?? false);
 			targets.push({ id: huntId(c.id), ...box, yieldCells: 4, stage: c.frozenSec > 0 ? 1 : 0, wait });
+		} else if (c.kind === 'jelly' && c.frozenSec > 0) {
+			const gx = worldToGrid(c.fromX);
+			const gz = worldToGrid(c.fromZ);
+			targets.push({ id: huntId(c.id), x0: gx, x1: gx, z0: gz, z1: gz, yieldCells: 2, stage: 1, wait: false });
 		} else if (c.kind === 'strider') {
 			c.feet.forEach((f, i) => {
 				if (f.phase === 'locked') return;
@@ -133,17 +141,18 @@ export class CreatureHunter {
 	/** A maneuver for the approaching intersection (ax, az) that cannot wait, or null. */
 	public tryManeuver(session: BotReadOnlySession, player: BotReadOnlyPlayer, mem: HuntMemory, ax: number, az: number): DriveRequest | null {
 		const creatures = session.creatures ?? [];
-		if (player.gridState.airborne) return null;
+		if (player.gridState.airborne && player.gridState.jumpStep < JUMP_LANDING_INTERVAL) return null;
 		if (creatures.some((c) => c.kind === 'hunter' && c.beatenSec < 0 && c.mode === 'clamped' && c.targetId === player.playerId)) {
-			const shake = this.planTrailJump(session, player, ax, az);
+			const shake = this.planTrailUnderpass(session, player, ax, az);
 			if (shake) return shake;
 		}
+		if (player.gridState.airborne) return null;
 		if (mem.lassoTargetId >= 0) return null; // Closing a loop comes first
 		for (const c of creatures) {
 			if (!isHuntable(c) || this.reservations.isCreatureOffLimits(c)) continue;
 			let move: DriveRequest | null = null;
 			if (c.kind === 'centipede' && c.part === 'whole') move = this.tryCut(session, player, c, ax, az);
-			else if (c.kind === 'jelly') move = this.tryPop(session, player, c, ax, az);
+			else if (c.kind === 'jelly' && c.frozenSec <= 0) move = this.tryPop(session, player, c, ax, az);
 			else if (c.kind === 'crab') move = this.tryFlank(session, player, c, ax, az, mem.huntTargetId === huntId(c.id));
 			if (move) return move;
 		}
@@ -181,6 +190,9 @@ export class CreatureHunter {
 		const colGX = worldToGrid(col.worldX);
 		const colGZ = worldToGrid(col.worldZ);
 		mem.mothPassSteps = Math.max(0, mem.mothPassSteps - 1);
+		const ownedMoths = (session.creatures ?? []).filter(
+			(c) => isHuntable(c) && c.kind === 'moth' && c.ownerId === player.playerId
+		).length;
 		for (const c of session.creatures ?? []) {
 			if (!isHuntable(c)) continue;
 			const id = huntId(c.id);
@@ -197,7 +209,7 @@ export class CreatureHunter {
 					if (c.ownerId === player.playerId) {
 						if (dist(colGX, colGZ) * GRID_SPACING <= MOTH_COLLECTOR_RADIUS) {
 							// The end of the trail comes past later: carry on with something else until then
-							mem.mothPassSteps = Math.ceil(player.gridState.getTrailTarget() / GRID_SPACING) + 5;
+							mem.mothPassSteps = Math.ceil(player.gridState.trailLengthLimit / GRID_SPACING) + 5;
 						}
 						if (mem.mothPassSteps === 0) {
 							add(id, dist(colGX, colGZ) - 14, [
@@ -207,7 +219,11 @@ export class CreatureHunter {
 								[colGX, colGZ - 3]
 							]);
 						}
-					} else if (c.ownerId === 0) {
+					} else if (
+						c.ownerId === 0 &&
+						ownedMoths < MAX_MOTHS_PER_RIDER &&
+						player.gridState.trailLengthLimit > FLOOR_TRAIL_LENGTH + 0.5
+					) {
 						this.addNear(add, id, glideX(c), glideZ(c), (d) => Math.max(0, d - 7) + 12, dist);
 					}
 					break;
@@ -215,6 +231,7 @@ export class CreatureHunter {
 					if (c.mode === 'patrol') this.addNear(add, id, glideX(c), glideZ(c), (d) => Math.max(0, d - 8) + 10, dist);
 					break;
 				case 'jelly': {
+					if (c.frozenSec > 0) break; // Frozen jellyfish is handled as a high-priority lasso target
 					const x = glideX(c);
 					const z = glideZ(c);
 					const arriveSec = dist(worldToGrid(x), worldToGrid(z)) * SEC_PER_CELL;
@@ -231,7 +248,7 @@ export class CreatureHunter {
 		for (const t of getCreatureLassoTargets(session, this.reservations)) {
 			const loop = t.x1 - t.x0 + t.z1 - t.z0 + 4;
 			const c = session.creatures!.find((o) => t.id - huntId(o.id) >= 0 && t.id - huntId(o.id) < 10)!;
-			const urgent = c.kind === 'centipede' && c.frozenSec > 0 ? -16 : 4;
+			const urgent = (c.kind === 'centipede' || c.kind === 'jelly') && c.frozenSec > 0 ? -16 : 4;
 			const fits = loop <= loopLimit;
 			// Two riders looping the same thing only cut each other's trails, so all but one keep out of the way
 			const claim = (fits ? LONG_TRAIL_CLAIM : 0) + (t.id === mem.huntTargetId ? (mem.huntClaim % LONG_TRAIL_CLAIM) + 1 : 0);
@@ -289,30 +306,72 @@ export class CreatureHunter {
 	// Centipede
 	// --------------------------------------------------------------------------------
 
-	/** Spots two cells to either side of the middle of its body, from where a jump crosses it. */
+	/** Spots to either side of the cuttable middle of its body, from where driving straight cuts it cleanly. */
 	private getFlankCells(c: CentipedeState): [number, number][] {
 		const cells: [number, number][] = [];
 		const n = c.cells.length / 2;
-		for (let i = 3; i < n - 3; i++) {
+		for (let i = CENTIPEDE_MIN_HALF_CELLS; i <= n - 1 - CENTIPEDE_MIN_HALF_CELLS; i++) {
 			const x = c.cells[i * 2];
 			const z = c.cells[i * 2 + 1];
-			const alongX = c.cells[i * 2 - 2] !== x;
-			for (const s of [-2, 2]) cells.push(alongX ? [x, z + s] : [x + s, z]);
+			const prevX = c.cells[(i - 1) * 2];
+			const prevZ = c.cells[(i - 1) * 2 + 1];
+			const nextX = c.cells[(i + 1) * 2];
+			const nextZ = c.cells[(i + 1) * 2 + 1];
+			if (prevZ === z && nextZ === z) {
+				for (const s of [-2, -1, 1, 2]) cells.push([x, z + s]);
+			} else if (prevX === x && nextX === x) {
+				for (const s of [-2, -1, 1, 2]) cells.push([x + s, z]);
+			}
+		}
+		if (cells.length > 0) return cells;
+		for (let i = CENTIPEDE_MIN_HALF_CELLS; i <= n - 1 - CENTIPEDE_MIN_HALF_CELLS; i++) {
+			const x = c.cells[i * 2];
+			const z = c.cells[i * 2 + 1];
+			for (const [dx, dz] of [
+				[1, 0],
+				[-1, 0],
+				[0, 1],
+				[0, -1]
+			] as const) {
+				if (!hasCentipedeCell(c, x + dx, z + dz)) cells.push([x + dx, z + dz]);
+			}
 		}
 		return cells;
 	}
 
+	private isCuttableCentipedeCell(c: CentipedeState, gx: number, gz: number): boolean {
+		const n = c.cells.length / 2;
+		for (let i = CENTIPEDE_MIN_HALF_CELLS; i <= n - 1 - CENTIPEDE_MIN_HALF_CELLS; i++) {
+			if (c.cells[i * 2] === gx && c.cells[i * 2 + 1] === gz) return true;
+		}
+		return false;
+	}
+
+	private hasSafeCutExit(session: BotReadOnlySession, playerId: number, c: CentipedeState, gx: number, gz: number, dir: CARDINAL_DIR): boolean {
+		for (const turnDir of TURNS) {
+			const outDir = applyTurn(dir, turnDir);
+			const exit = this.stepSafely(session, playerId, gx, gz, outDir);
+			if (exit && !hasCentipedeCell(c, exit.gx, exit.gz)) return true;
+		}
+		return false;
+	}
+
 	private tryCut(session: BotReadOnlySession, player: BotReadOnlyPlayer, c: CentipedeState, ax: number, az: number): DriveRequest | null {
+		if (hasCentipedeCell(c, ax, az)) return null;
 		for (const turnDir of TURNS) {
 			const dir = applyTurn(player.gridState.cardinalDir, turnDir);
-			let x = ax;
-			let z = az;
-			for (let step = 1; step < JUMP_LANDING_INTERVAL; step++) {
-				({ gx: x, gz: z } = session.arena.stepGridCoord(x, z, dir));
-				for (let i = 0; i < c.cells.length; i += 2) {
-					if (c.cells[i] !== x || c.cells[i + 1] !== z) continue;
-					if (this.driver.isSafeLassoJump(session, player.playerId, ax, az, dir)) return { turnDir, targetDir: null, jump: true };
+			const s1 = this.stepSafely(session, player.playerId, ax, az, dir);
+			if (!s1) continue;
+			if (this.isCuttableCentipedeCell(c, s1.gx, s1.gz)) {
+				if (this.hasSafeCutExit(session, player.playerId, c, s1.gx, s1.gz, dir)) {
+					return { turnDir, targetDir: null, jump: false };
 				}
+				continue;
+			}
+			if (hasCentipedeCell(c, s1.gx, s1.gz)) continue;
+			const s2 = this.stepSafely(session, player.playerId, s1.gx, s1.gz, dir);
+			if (s2 && this.isCuttableCentipedeCell(c, s2.gx, s2.gz) && this.hasSafeCutExit(session, player.playerId, c, s2.gx, s2.gz, dir)) {
+				return { turnDir, targetDir: null, jump: false };
 			}
 		}
 		return null;
@@ -322,9 +381,50 @@ export class CreatureHunter {
 	// Hunter
 	// --------------------------------------------------------------------------------
 
-	/** The first move of the shortest way to jump over any light trail, its own included. */
-	private planTrailJump(session: BotReadOnlySession, player: BotReadOnlyPlayer, ax: number, az: number): DriveRequest | null {
+	/** True if an airborne trail arc at (gx, gz) will still remain after `stepsAhead` more grid steps. */
+	private willAirTrailLast(session: BotReadOnlySession, player: BotReadOnlyPlayer, gx: number, gz: number, stepsAhead: number): boolean {
+		const airId = session.arena.getAirVehicleId(gx, gz);
+		if (airId === 0) return false;
+		if (airId !== player.playerId) return true;
+		const futureOdom = player.gridState.odometer + stepsAhead * GRID_SPACING;
+		const minStartDist = futureOdom - player.gridState.trailLengthLimit + 1e-3;
+		for (const seg of player.gridState.activeTrail) {
+			if (seg.startDist <= minStartDist) continue;
+			if ((seg.fromAirborne && seg.fromGX === gx && seg.fromGZ === gz) || (seg.toAirborne && seg.toGX === gx && seg.toGZ === gz)) {
+				return true;
+			}
+		}
+		return false;
+	}
+
+	/** True if jumping from (ax, az) along `dir` leaves room to immediately U-turn back under its own arc. */
+	private canJumpAndUnderpass(session: BotReadOnlySession, player: BotReadOnlyPlayer, ax: number, az: number, dir: CARDINAL_DIR): boolean {
+		if (!this.driver.isSafeLassoJump(session, player.playerId, ax, az, dir)) return false;
 		const arena = session.arena;
+		let air3X = ax;
+		let air3Z = az;
+		for (let step = 1; step < JUMP_LANDING_INTERVAL; step++) ({ gx: air3X, gz: air3Z } = arena.stepGridCoord(air3X, air3Z, dir));
+		const land = arena.stepGridCoord(air3X, air3Z, dir);
+		for (const sideTurn of [1, -1] as const) {
+			const d1 = applyTurn(dir, sideTurn);
+			const p1 = this.stepSafely(session, player.playerId, land.gx, land.gz, d1);
+			if (!p1) continue;
+			const d2 = applyTurn(d1, sideTurn);
+			const p2 = this.stepSafely(session, player.playerId, p1.gx, p1.gz, d2);
+			if (!p2) continue;
+			const d3 = applyTurn(d2, sideTurn);
+			const p3 = this.stepSafely(session, player.playerId, p2.gx, p2.gz, d3);
+			if (!p3 || p3.gx !== air3X || p3.gz !== air3Z) continue;
+			if (TURNS.some((t) => this.stepSafely(session, player.playerId, air3X, air3Z, applyTurn(d3, t)) !== null)) {
+				return true;
+			}
+		}
+		return false;
+	}
+
+	/** The first move to drive under any reachable airborne trail arc, or to jump and lay one to loop under. */
+	private planTrailUnderpass(session: BotReadOnlySession, player: BotReadOnlyPlayer, ax: number, az: number): DriveRequest | null {
+		if (session.arena.getAirVehicleId(ax, az) !== 0) return null;
 		interface Node {
 			x: number;
 			z: number;
@@ -333,40 +433,47 @@ export class CreatureHunter {
 			first: (typeof TURNS)[number] | null;
 		}
 		const key = (x: number, z: number): number => z * 1000 + x;
-		let level: Node[] = [{ x: ax, z: az, dir: player.gridState.cardinalDir, path: [key(player.gridState.gx, player.gridState.gz), key(ax, az)], first: null }];
+		const startPath = player.gridState.airborne ? [key(ax, az)] : [key(player.gridState.gx, player.gridState.gz), key(ax, az)];
+		const visited = new Set<number>();
+		let level: Node[] = [{ x: ax, z: az, dir: player.gridState.cardinalDir, path: startPath, first: null }];
 		for (let depth = 0; depth <= MAX_SHAKE_STEPS && level.length > 0; depth++) {
-			for (const node of level) {
-				for (const turnDir of TURNS) {
-					const dir = applyTurn(node.dir, turnDir);
-					let x = node.x;
-					let z = node.z;
-					let crosses = false;
-					for (let step = 1; step < JUMP_LANDING_INTERVAL; step++) {
-						({ gx: x, gz: z } = arena.stepGridCoord(x, z, dir));
-						if (arena.inBounds(x, z) && (arena.getGroundVehicleId(x, z) !== 0 || node.path.includes(key(x, z)))) crosses = true;
-					}
-					if (!crosses || node.path.includes(key(...this.jumpEnd(session, node.x, node.z, dir)))) continue;
-					if (!this.driver.isSafeLassoJump(session, player.playerId, node.x, node.z, dir)) continue;
-					return node.first === null ? { turnDir, targetDir: null, jump: true } : { turnDir: node.first, targetDir: null, jump: false };
-				}
-			}
 			const nextLevel: Node[] = [];
 			for (const node of level) {
 				for (const turnDir of TURNS) {
 					const dir = applyTurn(node.dir, turnDir);
 					const next = this.stepSafely(session, player.playerId, node.x, node.z, dir);
 					if (!next || node.path.includes(key(next.gx, next.gz))) continue;
-					nextLevel.push({ x: next.gx, z: next.gz, dir, path: [...node.path, key(next.gx, next.gz)], first: node.first ?? turnDir });
+					const first = node.first ?? turnDir;
+					if (
+						this.willAirTrailLast(session, player, next.gx, next.gz, depth + 1) &&
+						TURNS.some((t) => {
+							const exit = this.stepSafely(session, player.playerId, next.gx, next.gz, applyTurn(dir, t));
+							return exit !== null && !node.path.includes(key(exit.gx, exit.gz));
+						})
+					) {
+						return { turnDir: first, targetDir: null, jump: false };
+					}
+					const stateKey = key(next.gx, next.gz) * 4 + dir;
+					if (visited.has(stateKey)) continue;
+					visited.add(stateKey);
+					nextLevel.push({ x: next.gx, z: next.gz, dir, path: [...node.path, key(next.gx, next.gz)], first });
 				}
 			}
 			level = nextLevel;
 		}
-		return null;
-	}
 
-	private jumpEnd(session: BotReadOnlySession, x: number, z: number, dir: CARDINAL_DIR): [number, number] {
-		for (let step = 0; step < JUMP_LANDING_INTERVAL; step++) ({ gx: x, gz: z } = session.arena.stepGridCoord(x, z, dir));
-		return [x, z];
+		if (player.gridState.airborne) return null;
+		let fallback: (typeof TURNS)[number] | null = null;
+		for (const turnDir of TURNS) {
+			const dir = applyTurn(player.gridState.cardinalDir, turnDir);
+			if (this.canJumpAndUnderpass(session, player, ax, az, dir)) {
+				return { turnDir, targetDir: null, jump: true };
+			}
+			if (fallback === null && this.driver.isSafeLassoJump(session, player.playerId, ax, az, dir)) {
+				fallback = turnDir;
+			}
+		}
+		return fallback !== null ? { turnDir: fallback, targetDir: null, jump: true } : null;
 	}
 
 	// --------------------------------------------------------------------------------

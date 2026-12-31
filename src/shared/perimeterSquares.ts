@@ -20,8 +20,20 @@ export const INNER_SQUARE_COUNT = 4;
 export const CENTER_SQUARE_INDEX = 12; // First inner square index (12=NE, 13=SE, 14=SW, 15=NW)
 export const INNER_SQUARE_INDICES = [12, 13, 14, 15] as const;
 export const TOTAL_GRID_SQUARES = OUTER_SQUARE_COUNT + INNER_SQUARE_COUNT; // 16 (12 outer + 4 inner)
-/** The sculpture in the middle of each outer square blocks the cells up to this far from its center (3x3). */
-export const CENTERPIECE_RADIUS_GRID = 1;
+/**
+ * The octagonal sculpture in the middle of each outer square has its four flat cardinal base edges
+ * aligned to the ±(CENTERPIECE_RADIUS_GRID * 5) = ±15 world grid lines. A grid offset (dx, dz) from
+ * the square center lies inside/on that octagon iff |dx| <= 3, |dz| <= 3, and |dx| + |dz| <= 4
+ * (exact match to |x| <= 15, |z| <= 15, |x| + |z| <= 15 * sqrt(2) = 21.213).
+ */
+export const CENTERPIECE_RADIUS_GRID = 3;
+export const CENTERPIECE_OCTAGON_MANHATTAN_GRID = Math.floor(CENTERPIECE_RADIUS_GRID * Math.SQRT2); // 4
+
+export function isOffsetInsideCenterpiece(dx: number, dz: number): boolean {
+	const ax = Math.abs(dx);
+	const az = Math.abs(dz);
+	return ax <= CENTERPIECE_RADIUS_GRID && az <= CENTERPIECE_RADIUS_GRID && ax + az <= CENTERPIECE_OCTAGON_MANHATTAN_GRID;
+}
 export const ALL_SQUARES_POWERED_MASK = (1 << TOTAL_GRID_SQUARES) - 1; // 0xffff
 
 /** Maps Worm Hunt / quadrant round (0=NE, 1=SE, 2=SW, 3=NW) to its inner square index (12..15). */

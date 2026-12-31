@@ -10,6 +10,14 @@ from the owner's path, so a following Seeker costs no network traffic.
 ***********************************************************************************/
 
 import {
+	CRAB_DISTRACT_RADIUS,
+	CRAB_DISTRACT_RELEASE_RADIUS,
+	type CrabState,
+	type CreatureState,
+	isCreatureDown,
+	SEEKER_CRAB_BAIT_DIST
+} from '../shared/creatureDefs.js';
+import {
 	MAX_SEEKERS,
 	SEEKER_BEFRIEND_RADIUS,
 	SEEKER_ROAM_SPEED,
@@ -26,6 +34,7 @@ export interface SeekerRider {
 	worldX: number;
 	worldZ: number;
 	airborne: boolean;
+	inCinematic?: boolean;
 }
 
 const ROAM_LEG_MIN = 18.0;
@@ -81,6 +90,40 @@ export class SeekerField {
 	public scare(playerId: number): void {
 		const s = this.getFollowing(playerId);
 		if (s) this.scared.add(s.id);
+	}
+
+	/** World spot of the befriended Seeker currently hovering in front of crab `creatureId`, or null. */
+	public getCrabDistraction(creatureId: number): { x: number; z: number } | null {
+		for (let i = 0; i < this.seekers.length; i++) {
+			const s = this.seekers[i];
+			if (s.ownerId > 0 && s.distractCreatureId === creatureId && s.distractX !== undefined && s.distractZ !== undefined) {
+				return { x: s.distractX, z: s.distractZ };
+			}
+		}
+		return null;
+	}
+
+	private clearDistraction(s: SeekerState): void {
+		delete s.distractCreatureId;
+		delete s.distractX;
+		delete s.distractZ;
+		delete s.distractLookX;
+		delete s.distractLookZ;
+	}
+
+	/** Picks one fixed open spot in front of a crab where the Seeker hovers to hold its gaze. */
+	private pickCrabBaitSpot(cx: number, cz: number, facing: number): [number, number] {
+		for (const dist of [SEEKER_CRAB_BAIT_DIST, 8.5]) {
+			for (const offset of [0, 0.35, -0.35, 0.7, -0.7]) {
+				const a = facing + offset;
+				const bx = cx + Math.sin(a) * dist;
+				const bz = cz + Math.cos(a) * dist;
+				if (this.isOpenCell(this.round, worldToGrid(bx), worldToGrid(bz))) {
+					return [bx, bz];
+				}
+			}
+		}
+		return [cx + Math.sin(facing) * 8.5, cz + Math.cos(facing) * 8.5];
 	}
 
 	public static roamX(s: SeekerState): number {
@@ -169,7 +212,7 @@ export class SeekerField {
 	}
 
 	/** Advances every Seeker by one tick. `riders` holds everyone in the round who is not spectating. */
-	public step(dt: number, riders: readonly SeekerRider[]): SeekerEvent[] {
+	public step(dt: number, riders: readonly SeekerRider[], creatures: readonly CreatureState[] = []): SeekerEvent[] {
 		const events: SeekerEvent[] = [];
 
 		// Someone joined mid-round: make sure there is a Seeker for them too
@@ -183,13 +226,67 @@ export class SeekerField {
 			if (s.ownerId > 0) {
 				const rider = riders.find((r) => r.playerId === s.ownerId);
 				if (rider && canKeepSeeker(rider.state) && !this.scared.delete(s.id)) {
+					if (s.distractCreatureId) {
+						const crab = creatures.find(
+							(c): c is CrabState => c.kind === 'crab' && c.id === s.distractCreatureId
+						);
+						const stillValid =
+							crab !== undefined &&
+							crab.beatenSec < 0 &&
+							isCreatureDown(crab) &&
+							rider.state === VEHICLE_STATE.DRIVING &&
+							Math.hypot(rider.worldX - gridToWorld(crab.gx), rider.worldZ - gridToWorld(crab.gz)) <=
+								CRAB_DISTRACT_RELEASE_RADIUS;
+						if (stillValid) {
+							s.fromX = s.toX = s.distractX!;
+							s.fromZ = s.toZ = s.distractZ!;
+							continue;
+						}
+						this.clearDistraction(s);
+						s.fromX = s.toX = rider.worldX;
+						s.fromZ = s.toZ = rider.worldZ;
+						events.push({ reason: 'return', seekerId: s.id });
+						continue;
+					}
+
 					// Remembered so that it has somewhere to start from if its rider vanishes
 					s.fromX = s.toX = rider.worldX;
 					s.fromZ = s.toZ = rider.worldZ;
+
+					if (rider.state === VEHICLE_STATE.DRIVING && !rider.inCinematic && creatures.length > 0) {
+						let bestCrab: CrabState | null = null;
+						let bestD = CRAB_DISTRACT_RADIUS;
+						for (let j = 0; j < creatures.length; j++) {
+							const c = creatures[j];
+							if (c.kind !== 'crab' || c.beatenSec >= 0 || !isCreatureDown(c)) continue;
+							if (this.seekers.some((o) => o.ownerId > 0 && o.distractCreatureId === c.id)) continue;
+							const d = Math.hypot(rider.worldX - gridToWorld(c.gx), rider.worldZ - gridToWorld(c.gz));
+							if (d <= bestD) {
+								bestD = d;
+								bestCrab = c;
+							}
+						}
+						if (bestCrab) {
+							const cx = gridToWorld(bestCrab.gx);
+							const cz = gridToWorld(bestCrab.gz);
+							const [baitX, baitZ] = this.pickCrabBaitSpot(cx, cz, bestCrab.facing);
+							s.distractCreatureId = bestCrab.id;
+							s.distractX = baitX;
+							s.distractZ = baitZ;
+							s.distractLookX = cx;
+							s.distractLookZ = cz;
+							s.fromX = s.toX = baitX;
+							s.fromZ = s.toZ = baitZ;
+							events.push({ reason: 'distract', seekerId: s.id });
+						}
+					}
 					continue;
 				}
+				const startX = s.distractX ?? (rider ? rider.worldX : s.fromX);
+				const startZ = s.distractZ ?? (rider ? rider.worldZ : s.fromZ);
+				this.clearDistraction(s);
 				s.ownerId = 0;
-				this.pickRoamLeg(s, rider ? rider.worldX : s.fromX, rider ? rider.worldZ : s.fromZ);
+				this.pickRoamLeg(s, startX, startZ);
 				events.push({ reason: 'lost', seekerId: s.id });
 				continue;
 			}

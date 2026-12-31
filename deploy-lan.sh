@@ -210,6 +210,10 @@ fi
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$SCRIPT_DIR"
 
+if ! command -v node >/dev/null 2>&1 && [ -x "$HOME/.local/bin/node" ]; then
+	export PATH="$HOME/.local/bin:$PATH"
+fi
+
 needs_build() {
 	if [ ! -f "$SCRIPT_DIR/dist/server/server.js" ] || \
 	   [ ! -f "$SCRIPT_DIR/public/index.html" ] || \
@@ -231,8 +235,16 @@ else
 fi
 
 echo "==> [2/4] Preparing remote directory ($REMOTE_DIR) on $REMOTE_TARGET..."
-REMOTE_USER="${REMOTE_TARGET%@*}"
-ssh -t "$REMOTE_TARGET" "if [ ! -d '$REMOTE_DIR' ] || [ ! -w '$REMOTE_DIR' ]; then sudo mkdir -p '$REMOTE_DIR/data' && sudo chown -R $REMOTE_USER:$REMOTE_USER '$REMOTE_DIR'; else mkdir -p '$REMOTE_DIR/data'; fi"
+if [[ "$REMOTE_TARGET" == *@* ]]; then
+	REMOTE_USER="${REMOTE_TARGET%@*}"
+else
+	REMOTE_USER="$(ssh "$REMOTE_TARGET" 'id -un')"
+fi
+if [ -z "$REMOTE_USER" ]; then
+	echo "Error: Could not determine remote user for '$REMOTE_TARGET'." >&2
+	exit 1
+fi
+ssh -t "$REMOTE_TARGET" "if [ ! -d '$REMOTE_DIR' ] || [ ! -w '$REMOTE_DIR' ]; then sudo mkdir -p '$REMOTE_DIR/data' && sudo chown -R '$REMOTE_USER:$REMOTE_USER' '$REMOTE_DIR'; else mkdir -p '$REMOTE_DIR/data'; fi"
 
 echo "==> [3/4] Syncing runtime files (public/ & dist/) to $REMOTE_TARGET:$REMOTE_DIR..."
 # Note: excludes 'data/leaderboard.json' so production high scores are preserved across deployments

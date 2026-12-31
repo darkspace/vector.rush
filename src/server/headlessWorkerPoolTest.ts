@@ -547,13 +547,14 @@ async function runTests(): Promise<void> {
 		assert.equal(personalCode, derivePrivateRoomCode('persist_owner_cid'));
 		assert.equal(personalCode.length, 6);
 
-		// Verify fixed vehicle speed tier mapping across all 5 vehicles
+		// Verify fixed vehicle speed tier mapping across all 6 vehicles
 		const { getVehicleSpeedTier } = await import('../shared/gridDefs.js');
 		assert.equal(getVehicleSpeedTier('SPECTRUM'), 'SLOWER');
-		assert.equal(getVehicleSpeedTier('NONE'), 'SLOWER');
+		assert.equal(getVehicleSpeedTier('ROVER'), 'SLOWER');
 		assert.equal(getVehicleSpeedTier('PROTOTYPE'), 'STANDARD');
 		assert.equal(getVehicleSpeedTier('INTERCEPTOR'), 'STANDARD');
 		assert.equal(getVehicleSpeedTier('HYPERDRONE'), 'HURRY');
+		assert.equal(getVehicleSpeedTier('HOLOCYCLE'), 'HURRY');
 
 		// Customize room bots: remove default bot and add Bladebot (HYPERDRONE -> fixed HURRY / AVAILABLE_COLORS[0])
 		owner1.ws.send(JSON.stringify({ type: 'remove_bot' }));

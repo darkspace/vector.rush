@@ -27,6 +27,8 @@ import {
 	ALL_RESTORE_SPIRES_MASK,
 	ALL_SQUARES_POWERED_MASK,
 	CARDINAL_DIR,
+	CENTERPIECE_RADIUS_GRID,
+	isOffsetInsideCenterpiece,
 	CENTER_SPIRE_POINTS,
 	CENTER_SQUARE_INDEX,
 	CINEMATIC_RESTORE_FLY_BACK,
@@ -41,8 +43,9 @@ import {
 	FLOOR_TRAIL_INTERSECTIONS,
 	FLOOR_TRAIL_LENGTH,
 	MAX_TRAIL_LENGTH,
-	SPEEDPAD_TRAIL_INTERSECTIONS,
-	SPEEDPAD_TRAIL_LENGTH,
+	MIN_TRAIL_INTERSECTIONS,
+	MIN_TRAIL_LENGTH,
+	SEEKER_CINEMATIC_DURATION_SEC,
 	MINIGAME_COUNTDOWN_SEC,
 	MINIGAME_ROUND_COUNT,
 	OUTER_SQUARE_COUNT,
@@ -509,23 +512,28 @@ function testAll12MinigamePathsAndSpeedpads(): void {
 	fullArena.rasterizePowerTower();
 	fullArena.rasterizeSpeedpads(SPEEDPAD_PLACEMENTS);
 
-	// A sculpture stands in the middle of every outer square, with room to drive around it, and comes and goes with the square
+	// An octagonal sculpture stands in the middle of every outer square, matching its grid-aligned base, and comes and goes with the square
 	for (const sq of GRID_SQUARES.filter((s) => s.isOuter)) {
-		const ringIsFree = (arena: GridArena, r: number, free: boolean): boolean => {
-			for (let d = -r; d <= r; d++) {
-				for (const [dx, dz] of [[d, -r], [d, r], [-r, d], [r, d]]) {
-					if ((arena.evaluateCollision(sq.centerGX + dx, sq.centerGZ + dz, false) === 'None') !== free) return false;
+		const checkFootprint = (arena: GridArena, active: boolean): void => {
+			const span = CENTERPIECE_RADIUS_GRID + 1;
+			for (let dz = -span; dz <= span; dz++) {
+				for (let dx = -span; dx <= span; dx++) {
+					const expectedFree = !active || !isOffsetInsideCenterpiece(dx, dz);
+					const actualFree = arena.evaluateCollision(sq.centerGX + dx, sq.centerGZ + dz, false) === 'None';
+					assert.equal(
+						actualFree,
+						expectedFree,
+						`Centerpiece of square ${sq.index} offset (${dx},${dz}) expected free=${expectedFree} when active=${active}`
+					);
 				}
 			}
-			return true;
 		};
-		assert.ok(ringIsFree(fullArena, 0, false) && ringIsFree(fullArena, 1, false), `The centerpiece of square ${sq.index} must be solid`);
-		assert.ok(ringIsFree(fullArena, 2, true) && ringIsFree(fullArena, 3, true), `There must be room around the centerpiece of square ${sq.index}`);
+		checkFootprint(fullArena, true);
 		const arena = new GridArena();
 		arena.setSquareBuildingsActive(BUILDING_FOOTPRINTS, sq.index, true);
-		assert.ok(ringIsFree(arena, 1, false), 'It must rise with its square');
+		checkFootprint(arena, true);
 		arena.setSquareBuildingsActive(BUILDING_FOOTPRINTS, sq.index, false);
-		assert.ok(ringIsFree(arena, 1, true) && ringIsFree(arena, 0, true), 'It must be gone with its square');
+		checkFootprint(arena, false);
 	}
 	const isSolid = (gx: number, gz: number): boolean => {
 		if (gx <= 0 || gx >= GRID_SIZE - 1 || gz < 0 || gz >= GRID_SIZE) return true;
@@ -1440,20 +1448,13 @@ function testReactorNoTrailZone(): void {
 	const v1 = new GridVehicleState(1);
 	v1.reset(arena, gridToWorld(90), gridToWorld(80), CARDINAL_DIR.DOWN);
 	v1.speed = 20;
-	for (let step = 0; step < 100 && v1.gz < 86; step++) {
+	for (let step = 0; step < 100 && v1.gz < 83; step++) {
 		v1.step(arena, 0.05);
 	}
 	assert.equal(v1.collided, false, 'Vehicle 1 should cross North forcefield cleanly');
 	assert.equal(arena.getGroundVehicleId(90, 80), 1, 'Outside North cell (90,80) must have V1 ground trail');
 	assert.equal(arena.getGroundVehicleId(90, 81), 1, 'Outer speedpad lane (90,81) must have V1 ground trail');
 	assert.equal(arena.getGroundVehicleId(90, 82), 1, 'Inner speedpad lane (90,82) must have V1 ground trail');
-	for (let gz = REACTOR_NO_TRAIL_MIN_GRID; gz <= 86; gz++) {
-		assert.equal(
-			arena.getFlags(90, gz) & TRAIL_BITS_MASK,
-			0,
-			`No trail/edge bits may be stamped inside Reactor square at (90,${gz})`
-		);
-	}
 
 	// Vehicle 3 crossing V1's still-active trail OUTSIDE on inner speedpad lane (90, 82) MUST collide
 	const v3 = new GridVehicleState(3);
@@ -1465,6 +1466,17 @@ function testReactorNoTrailZone(): void {
 	assert.equal(v3.collided, true, 'Crossing V1 trail on speedpad lane (90,82) outside wall must collide');
 	assert.equal(v3.collisionReason, 'Trail');
 	arena.clearVehicleTrails(3);
+
+	for (let step = 0; step < 100 && v1.gz < 86; step++) {
+		v1.step(arena, 0.05);
+	}
+	for (let gz = REACTOR_NO_TRAIL_MIN_GRID; gz <= 86; gz++) {
+		assert.equal(
+			arena.getFlags(90, gz) & TRAIL_BITS_MASK,
+			0,
+			`No trail/edge bits may be stamped inside Reactor square at (90,${gz})`
+		);
+	}
 
 	// Continue Vehicle 1 through the rest of the Reactor square [83..117] out to (90, 119)
 	for (let step = 0; step < 300 && v1.gz < 119; step++) {
@@ -1496,11 +1508,15 @@ function testReactorNoTrailZone(): void {
 	v4.reset(arena, gridToWorld(89), gridToWorld(80), CARDINAL_DIR.DOWN);
 	v4.speed = 20;
 	v4.handleRequest({ turnDir: 0, targetDir: null, jump: true });
-	for (let step = 0; step < 120 && v4.gz < 86; step++) {
+	for (let step = 0; step < 120 && v4.gz < 84; step++) {
 		v4.step(arena, 0.05);
 	}
 	assert.equal(v4.collided, false, 'Jumping through Reactor forcefield boundary must succeed cleanly');
 	assert.equal(arena.getAirVehicleId(89, 82), 4, 'Airborne cell (89,82) outside wall must carry V4 air trail');
+	for (let step = 0; step < 120 && v4.gz < 86; step++) {
+		v4.step(arena, 0.05);
+	}
+	assert.equal(v4.collided, false, 'Landing inside Reactor no-trail square must succeed cleanly');
 	for (let gz = 83; gz <= 86; gz++) {
 		assert.equal(
 			arena.getFlags(89, gz) & TRAIL_BITS_MASK,
@@ -1849,13 +1865,13 @@ function testSpireArrivalWithBlockedCellBehind(): void {
 function testTrailLengthLimit60Units(): void {
 	assert.equal(MAX_TRAIL_INTERSECTIONS, 20);
 	assert.equal(MAX_TRAIL_LENGTH, 100);
-	assert.equal(FLOOR_TRAIL_INTERSECTIONS, 10);
-	assert.equal(FLOOR_TRAIL_LENGTH, 50);
-	assert.equal(SPEEDPAD_TRAIL_INTERSECTIONS, 5);
-	assert.equal(SPEEDPAD_TRAIL_LENGTH, 25);
+	assert.equal(FLOOR_TRAIL_INTERSECTIONS, 4);
+	assert.equal(FLOOR_TRAIL_LENGTH, 20);
+	assert.equal(MIN_TRAIL_INTERSECTIONS, 4);
+	assert.equal(MIN_TRAIL_LENGTH, 20);
 
 	// 1. Straight driving on regular floor > 100 units (28 intersections = 140 units): verify older tail cells vacate
-	//    while the active 100-unit span stays solid.
+	//    while the active 20-unit (4-segment) default trail stays solid.
 	const arena = new GridArena();
 	const v1 = new GridVehicleState(1);
 	v1.reset(arena, gridToWorld(20), gridToWorld(20), CARDINAL_DIR.RIGHT);
@@ -1866,22 +1882,22 @@ function testTrailLengthLimit60Units(): void {
 	assert.ok(v1.odometer >= 140.0, `Expected odometer >= 140, got ${v1.odometer}`);
 	assert.equal(v1.collided, false);
 	assert.equal(v1.trailLengthLimit, FLOOR_TRAIL_LENGTH);
-	assert.equal(v1.activeTrail.length, FLOOR_TRAIL_INTERSECTIONS, 'Active trail FIFO on regular floor must stay capped at 10 segments (50 units)');
+	assert.equal(v1.activeTrail.length, FLOOR_TRAIL_INTERSECTIONS, 'Active trail FIFO on regular floor must stay capped at 4 segments (20 units)');
 
-	// At odometer >= 140 (gx=48 claiming 48->49), the oldest segments (gx 20..38) are vacated;
-	// active trail segments 39->40 .. 48->49 keep gx 39..49 solid (10 segments = 50 units).
-	for (let gx = 20; gx <= 38; gx++) {
+	// At odometer >= 140 (gx=48 claiming 48->49), older segments (gx 20..44) are vacated;
+	// active trail segments 45->46 .. 48->49 keep gx 45..49 solid (4 segments = 20 units).
+	for (let gx = 20; gx <= 44; gx++) {
 		assert.equal(arena.getGroundVehicleId(gx, 20), 0, `Evicted tail cell (${gx},20) must be cleared`);
 		assert.equal(arena.evaluateCollision(gx, 20, false, 0, 2), 'None', `Evicted tail cell (${gx},20) must be passable`);
 	}
-	for (let gx = 39; gx <= 49; gx++) {
+	for (let gx = 45; gx <= 49; gx++) {
 		assert.equal(arena.getGroundVehicleId(gx, 20), 1, `Active trail cell (${gx},20) must remain solid`);
 		assert.equal(arena.evaluateCollision(gx, 20, false, 0, 2), 'Trail', `Active trail cell (${gx},20) must block vehicles`);
 	}
 
-	// 1b. Dynamic trail length transitions: regular floor (100) -> speedpad (50) -> regular floor (100) smoothly (no abrupt truncation!)
+	// 1b. Speedpads boost speed WITHOUT shrinking trail length (stays 20u on regular floor AND speedpads);
+	//     Seekers multiply trail length 5x (20u -> 100u).
 	const padArena = new GridArena();
-	// Place a long East-West speedpad corridor along gz=30 from gx=45..70 (25 intersections = 125 units)
 	padArena.rasterizeSpeedpads([
 		{
 			id: 1,
@@ -1901,77 +1917,49 @@ function testTrailLengthLimit60Units(): void {
 	const vp = new GridVehicleState(1);
 	vp.reset(padArena, gridToWorld(20), gridToWorld(30), CARDINAL_DIR.RIGHT);
 	vp.speed = 20;
-	// Drive 120 units on regular floor (gx 20 -> 44, strictly before speedpad at gx=45): full 50-unit trail (10 segments)
 	for (let step = 0; step < 400 && vp.gx < 44; step++) {
 		vp.step(padArena, 0.025);
 	}
 	assert.equal(vp.speedpadBoosted, false);
-	assert.equal(vp.activeTrail.length, 10, 'Before entering speedpad, trail must be 10 segments (50 units)');
-	assert.equal(vp.trailLengthLimit, 50);
+	assert.equal(vp.activeTrail.length, 4, 'Before entering speedpad, trail must be 4 segments (20 units)');
+	assert.equal(vp.trailLengthLimit, 20);
 
-	// Drive ~20 units onto speedpad: must smoothly shorten (NO immediate jump to 25!)
-	for (let step = 0; step < 200 && vp.gx < 49; step++) {
+	// Sustained speedpad driving must boost speed while keeping trail length unchanged at 20u (4 segments)
+	for (let step = 0; step < 600 && vp.gx < 65; step++) {
 		vp.step(padArena, 0.025);
 	}
 	assert.equal(vp.speedpadBoosted, true);
-	assert.ok(
-		vp.trailLengthLimit > 25 && vp.trailLengthLimit < 40,
-		`After ~20u on speedpad, trailLengthLimit must transition smoothly (~30), got ${vp.trailLengthLimit}`
-	);
-	assert.ok(
-		vp.activeTrail.length >= 5 && vp.activeTrail.length < 10,
-		`After ~20u on speedpad, activeTrail must shrink gradually, got ${vp.activeTrail.length}`
-	);
+	assert.equal(vp.trailLengthLimit, FLOOR_TRAIL_LENGTH, 'Speedpad must NOT shrink trailLengthLimit');
+	assert.equal(vp.activeTrail.length, FLOOR_TRAIL_INTERSECTIONS, 'Speedpad must keep activeTrail at 4 segments (20 units)');
 
-	// Continue on speedpad to gx=65: must settle cleanly at 25 units (5 segments)
-	for (let step = 0; step < 400 && vp.gx < 65; step++) {
-		vp.step(padArena, 0.025);
-	}
-	assert.equal(vp.speedpadBoosted, true);
-	assert.equal(vp.trailLengthLimit, SPEEDPAD_TRAIL_LENGTH, 'Sustained speedpad driving must cap trailLengthLimit at 25');
-	assert.equal(vp.activeTrail.length, SPEEDPAD_TRAIL_INTERSECTIONS, 'Sustained speedpad driving must cap activeTrail at 5 segments (25 units)');
-
-	// Exit speedpad and drive ~20 units on regular floor: must smoothly grow (~45 units)
-	for (let step = 0; step < 400 && vp.gx < 75; step++) {
+	// Exit speedpad onto regular floor: still 20u (4 segments)
+	for (let step = 0; step < 600 && vp.gx < 80; step++) {
 		vp.step(padArena, 0.025);
 	}
 	assert.equal(vp.speedpadBoosted, false);
-	assert.ok(
-		vp.trailLengthLimit > 35 && vp.trailLengthLimit < 50,
-		`After exiting speedpad for ~20u, trailLengthLimit must grow smoothly, got ${vp.trailLengthLimit}`
-	);
-	assert.ok(
-		vp.activeTrail.length >= 5 && vp.activeTrail.length < 10,
-		`After exiting speedpad for ~20u, activeTrail must grow smoothly, got ${vp.activeTrail.length}`
-	);
+	assert.equal(vp.trailLengthLimit, FLOOR_TRAIL_LENGTH);
+	assert.equal(vp.activeTrail.length, FLOOR_TRAIL_INTERSECTIONS);
 
-	// Continue on regular floor to gx=90: must return cleanly to 50 units (10 segments)
-	for (let step = 0; step < 600 && vp.gx < 90; step++) {
-		vp.step(padArena, 0.025);
-	}
-	assert.equal(vp.trailLengthLimit, FLOOR_TRAIL_LENGTH, 'Sustained regular floor driving must restore trailLengthLimit to 50');
-	assert.equal(vp.activeTrail.length, FLOOR_TRAIL_INTERSECTIONS, 'Sustained regular floor driving must restore activeTrail to 10 segments (50 units)');
-
-	// Followed by a Seeker: limit smoothly grows 50 -> 100 (20 segments), then shrinks back once it is gone.
+	// Followed by a Seeker: limit smoothly grows 20 -> 100 (5x, 20 segments), then shrinks back once it is gone.
 	vp.seekerBoost = true;
-	for (let step = 0; step < 400 && vp.gx < 95; step++) {
+	for (let step = 0; step < 400 && vp.gx < 88; step++) {
 		vp.step(padArena, 0.025);
 	}
 	assert.ok(
-		vp.trailLengthLimit > 60 && vp.trailLengthLimit < 90,
+		vp.trailLengthLimit > 45 && vp.trailLengthLimit < 90,
 		`With a Seeker the limit must grow smoothly toward 100, got ${vp.trailLengthLimit}`
 	);
-	for (let step = 0; step < 600 && vp.gx < 105; step++) {
+	for (let step = 0; step < 800 && vp.gx < 105; step++) {
 		vp.step(padArena, 0.025);
 	}
 	assert.equal(vp.trailLengthLimit, MAX_TRAIL_LENGTH, 'Sustained driving with a Seeker must reach trailLengthLimit 100');
 	assert.equal(vp.activeTrail.length, MAX_TRAIL_INTERSECTIONS, 'Trail with a Seeker must reach 20 segments (100 units)');
 	vp.seekerBoost = false;
-	for (let step = 0; step < 800 && vp.gx < 125; step++) {
+	for (let step = 0; step < 1200 && vp.gx < 130; step++) {
 		vp.step(padArena, 0.025);
 	}
-	assert.equal(vp.trailLengthLimit, FLOOR_TRAIL_LENGTH, 'Losing the Seeker must smoothly return the limit to 50');
-	assert.equal(vp.activeTrail.length, FLOOR_TRAIL_INTERSECTIONS);
+	assert.equal(vp.trailLengthLimit, MAX_TRAIL_LENGTH, 'When Seeker breaks away, trail length must NOT shrink');
+	assert.equal(vp.activeTrail.length, MAX_TRAIL_INTERSECTIONS, 'Active trail must stay 100u after Seeker breaks away');
 
 	// 2. Jump arch trail cleanup: jumping early then driving > 100 units clears all airborne cells & ramp bits
 	const arenaAir = new GridArena();
@@ -2045,7 +2033,7 @@ function testTrailLengthLimit60Units(): void {
 	assert.ok(lenAfterRewind <= 0.05, `Expected 0-length snapshot trail after rewinding past tail, got ${lenAfterRewind}`);
 
 	session.dispose();
-	console.log('[PASS] Dynamic trail length (25u speedpad / 50u floor / 100u with a Seeker): smooth shrink/grow transitions, ground/air tail eviction, snapshot trimming & safe rewind verified.');
+	console.log('[PASS] Dynamic trail length (20u default on floor & speedpad / 100u 5x with a Seeker): no speedpad shrinkage, ground/air tail eviction, snapshot trimming & safe rewind verified.');
 }
 
 function testWormHuntMechanics(): void {
@@ -2419,19 +2407,28 @@ function testSeekerMechanics(): void {
 	assert.equal(ownerOf(0), 0, `A jump farther than ${SEEKER_BEFRIEND_RADIUS}u away must not win a Seeker over`);
 	assert.equal(p1.gridState.trailLengthLimit, FLOOR_TRAIL_LENGTH, 'Without a Seeker the trail must stay at 50u');
 
-	// Jumping close to it is
+	// Jumping close to it is: starts the trail-lengthening cinematic, pauses vehicle while regrowing trail from history, then resumes
 	sent.length = 0;
-	start(p1, 114, 60);
-	run(0.6);
+	place(0, 140, 60);
+	start(p1, 118, 60);
+	for (let t = 0; t < 200 && p1.gridState.gx < 137; t++) session.stepHeadlessTick(TICK_DT);
 	jump(p1);
 	run(0.6);
 	assert.equal(ownerOf(0), p1.playerId, 'Jumping next to a free Seeker must make it follow');
 	assert.deepEqual(reasons(), ['befriend'], 'Winning a Seeker over must be announced exactly once');
+	assert.ok(p1.seekerCinematicElapsedSec >= 0, 'Befriending must start the Seeker trail-lengthening cinematic');
+	const pausedOdom = p1.gridState.odometer;
 	place(1, p1.gridState.gx + 7, 60);
 	sent.length = 0;
-	run(3.2);
+	run(1.0);
+	assert.equal(p1.gridState.odometer, pausedOdom, 'Vehicle must remain stopped during the Seeker cinematic');
+	assert.ok(p1.gridState.trailLengthLimit > FLOOR_TRAIL_LENGTH, 'Trail must grow from history during the cinematic');
+	run(SEEKER_CINEMATIC_DURATION_SEC);
+	assert.equal(p1.seekerCinematicElapsedSec, -1, 'Cinematic must finish and resume driving');
+	assert.ok(p1.gridState.odometer > pausedOdom + 5, 'Vehicle must start driving again once the cinematic ends');
 	assert.equal(p1.gridState.seekerBoost, true);
-	assert.equal(p1.gridState.trailLengthLimit, MAX_TRAIL_LENGTH, 'A following Seeker must raise the trail limit to 100u');
+	assert.equal(p1.gridState.trailLengthLimit, MAX_TRAIL_LENGTH, 'A following Seeker must raise the trail limit 5x to 100u');
+	assert.ok(p1.gridState.activeTrail.length >= 16, `Regrown trail from history must reclaim active segments, got ${p1.gridState.activeTrail.length}`);
 	assert.deepEqual(sent, [], 'A following Seeker must not cost any network traffic');
 
 	// One each: its rider cannot collect a second one, and another rider cannot take it

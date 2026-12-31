@@ -24,7 +24,8 @@ import {
 	isCreatureDown,
 	MOTH_COLLECTOR_RADIUS
 } from '../../shared/creatureDefs.js';
-import { gridToWorld, POWER_COLLECTORS } from '../../shared/gridDefs.js';
+import { FLOOR_TRAIL_LENGTH, gridToWorld, MAX_TRAIL_LENGTH, POWER_COLLECTORS } from '../../shared/gridDefs.js';
+import { EnergyCirclePool } from '../energyCircles.js';
 import { soundFX } from '../soundFX.js';
 import { CentipedeParts, CentipedeVisual } from './centipedeVisual.js';
 import {
@@ -32,6 +33,7 @@ import {
 	type CreatureContext,
 	type CreatureRiderView,
 	CreatureVisual,
+	createBlip,
 	createFloorMaterial,
 	SparkPool
 } from './creatureRig.js';
@@ -125,20 +127,31 @@ export class CreatureShow {
 	private readonly active: CreatureVisual[] = [];
 	private readonly pool: CreatureVisual[] = [];
 	private readonly sparks = new SparkPool();
+	private readonly energyCircles = new EnergyCirclePool(120);
 	private readonly zap = new ZapBolt();
 	private readonly collectorRing: Mesh;
 	private readonly collectorMat: MeshBasicMaterial;
+	private readonly mothCollectorBlip: CreatureBlip = createBlip(0xffd23c);
 	private readonly ctx: CreatureContext;
+	private lastAudioViewerId = 0;
+	private wasMothAttachedToViewer = false;
+	private mothAudioPulseTimer = 0;
 
 	constructor(
 		scene: Scene,
-		getRider: (playerId: number) => CreatureRiderView | null,
-		/** Shows a short message to the local player. */
-		private readonly tell: (message: string, durationMs: number) => void
+		getRider: (playerId: number) => CreatureRiderView | null
 	) {
 		this.group.name = 'Creatures';
 		this.group.visible = false;
-		this.ctx = { time: 0, round: 0, viewer: null, viewerId: 0, getRider, sparks: this.sparks };
+		this.ctx = {
+			time: 0,
+			round: 0,
+			viewer: null,
+			viewerId: 0,
+			getRider,
+			sparks: this.sparks,
+			energyCircles: this.energyCircles
+		};
 		this.collectorMat = createFloorMaterial(0xffd23c);
 		this.collectorRing = new Mesh(
 			new RingGeometry(MOTH_COLLECTOR_RADIUS - 0.6, MOTH_COLLECTOR_RADIUS, 96).rotateX(-Math.PI * 0.5),
@@ -146,7 +159,7 @@ export class CreatureShow {
 		);
 		this.collectorRing.position.y = 0.12;
 		this.collectorRing.renderOrder = 3;
-		this.group.add(this.parts.group, this.sparks.points, this.zap.mesh, this.collectorRing);
+		this.group.add(this.parts.group, this.sparks.points, this.energyCircles.mesh, this.zap.mesh, this.collectorRing);
 		for (const kind of KINDS) this.release(this.create(kind)); // So that their shaders are ready early
 		scene.add(this.group);
 	}
@@ -213,20 +226,49 @@ export class CreatureShow {
 	}
 
 	/** Applies what changed since the last message. */
-	public apply(changed: readonly CreatureState[], removed: readonly number[], events: readonly CreatureEvent[], localId: number): void {
+	public apply(changed: readonly CreatureState[], removed: readonly number[], events: readonly CreatureEvent[]): void {
 		for (const s of changed) this.put(s);
-		for (const e of events) this.play(e, localId);
+		for (const e of events) this.play(e);
 		for (const id of removed) this.drop(id);
 	}
 
 	public clear(): void {
 		this.sync([]);
+		this.energyCircles.clear();
 		this.zap.stop();
+		this.collectorMat.opacity = 0;
+		this.collectorRing.visible = false;
+		this.wasMothAttachedToViewer = false;
+		this.mothAudioPulseTimer = 0;
 	}
 
 	/** True while any creature still has to be beaten. */
 	public hasLiving(): boolean {
 		return this.active.some((v) => v.state!.beatenSec < 0);
+	}
+
+	/** True while a Light Moth is attached and actively eating `viewerId`'s trail. */
+	public isMothAttachedTo(viewerId: number): boolean {
+		if (viewerId <= 0) return false;
+		for (const v of this.active) {
+			const s = v.state!;
+			if (s.kind === 'moth' && s.beatenSec < 0 && s.ownerId === viewerId && s.feeding && isCreatureDown(s)) {
+				return true;
+			}
+		}
+		return false;
+	}
+
+	/** Power Collector objective blip while a Light Moth is attached to `viewerId`'s tail, or null. */
+	public getMothCollectorObjective(viewerId: number, round = this.ctx.round): CreatureBlip | null {
+		if (!this.isMothAttachedTo(viewerId)) return null;
+		const c = POWER_COLLECTORS[round] ?? POWER_COLLECTORS[0];
+		this.mothCollectorBlip.id = 70999;
+		this.mothCollectorBlip.worldX = c.worldX;
+		this.mothCollectorBlip.worldZ = c.worldZ;
+		this.mothCollectorBlip.isPrey = false;
+		this.mothCollectorBlip.hint = 'MOTH EATING TRAIL! LEAD IT TO THE POWER COLLECTOR';
+		return this.mothCollectorBlip;
 	}
 
 	/** Creatures for the radar and the objective pointer. The entries keep moving with them. */
@@ -239,13 +281,16 @@ export class CreatureShow {
 		for (const v of this.active) {
 			const s = v.state!;
 			if (s.kind === 'hunter' && s.beatenSec < 0 && s.mode === 'clamped' && s.targetId === viewerId) {
-				return 'HUNTER ON YOU! JUMP OVER ANY LIGHT TRAIL';
+				return 'HUNTER ON YOU! DRIVE UNDER ANY TRAIL ARC';
 			}
+		}
+		if (this.isMothAttachedTo(viewerId)) {
+			return 'MOTH EATING TRAIL! LEAD IT TO THE POWER COLLECTOR';
 		}
 		return '';
 	}
 
-	private play(e: CreatureEvent, localId: number): void {
+	private play(e: CreatureEvent): void {
 		const visual = this.find(e.creatureId);
 		if (!visual) return;
 		const s = visual.state!;
@@ -256,7 +301,6 @@ export class CreatureShow {
 			_at.y = 0.5;
 		}
 		const color = COLORS[s.kind];
-		const isLocal = e.playerId !== undefined && e.playerId > 0 && e.playerId === localId;
 		soundFX.playCreature(s.kind, e.reason, _at);
 
 		switch (e.reason) {
@@ -273,43 +317,26 @@ export class CreatureShow {
 					_at.set(gridToWorld(s.tailGX), 1.2, gridToWorld(s.tailGZ));
 					this.sparks.burst(_at, 0xffb050, 46, 13, 1.0);
 				}
-				if (isLocal) this.tell('CENTIPEDE CUT IN TWO: LOOP EACH HALF', 3000);
 				break;
 			case 'freeze':
 				this.sparks.burst(_at, 0x9fe8ff, 34, 8, 1.0);
-				if (isLocal) this.tell('FROZEN! LOOP IT AGAIN BEFORE IT THAWS', 3200);
 				break;
 			case 'thaw':
 				this.sparks.burst(_at, 0x9fe8ff, 26, 10);
 				break;
-			case 'feed':
-				if (isLocal && !this.active.some((v) => v !== visual && v.state!.kind === 'moth' && v.state!.ownerId === localId)) {
-					this.tell('A MOTH IS EATING YOUR TRAIL: LEAD IT TO THE COLLECTOR', 3600);
-				}
-				break;
-			case 'chase':
-				if (isLocal) this.tell('A HUNTER IS AFTER YOU', 2200);
-				break;
 			case 'clamp':
 				this.sparks.burst(_at, color, 24, 10);
-				if (isLocal) this.tell('HUNTER ON YOU! JUMP OVER ANY LIGHT TRAIL', 3600);
 				break;
 			case 'stomp':
 				this.sparks.burst(_at, color, 7, 7, 0.6);
 				break;
 			case 'lock':
 				this.sparks.burst(_at.setY(1.5), 0x9fe8ff, 40, 12, 1.0);
-				if (isLocal && s.kind === 'strider') {
-					const locked = s.feet.filter((f) => f.phase === 'locked').length;
-					if (locked < 4) this.tell(`STRIDER LEG LOCKED: ${locked} OF 4`, 2600);
-				}
 				break;
 			case 'beaten':
 				if (s.kind === 'moth') {
 					const c = POWER_COLLECTORS[this.ctx.round] ?? POWER_COLLECTORS[0];
 					this.zap.strike(_at.set(c.worldX, 14, c.worldZ), visual);
-				} else if (s.kind === 'strider') {
-					this.tell('A STRIDER IS GOING DOWN', 3200);
 				}
 				this.sparks.burst(_at.copy(visual.pos), 0xffffff, 40, 12, 1.0);
 				break;
@@ -318,8 +345,15 @@ export class CreatureShow {
 
 	/** Call after the vehicles have moved this frame. */
 	public update(dt: number, viewerId: number, round: number, active: boolean): void {
-		this.group.visible = active && (this.active.length > 0 || this.sparks.points.visible);
-		if (!active) return;
+		this.group.visible = active && (this.active.length > 0 || this.sparks.points.visible || this.energyCircles.mesh.visible);
+		if (!active) {
+			this.energyCircles.clear();
+			this.collectorMat.opacity = 0;
+			this.collectorRing.visible = false;
+			this.wasMothAttachedToViewer = false;
+			this.mothAudioPulseTimer = 0;
+			return;
+		}
 		const ctx = this.ctx;
 		ctx.time += dt;
 		ctx.round = round;
@@ -332,16 +366,50 @@ export class CreatureShow {
 			s.ageSec += dt;
 			if (s.beatenSec >= 0) s.beatenSec += dt;
 			v.update(dt, ctx);
-			fed ||= s.kind === 'moth' && s.beatenSec < 0 && s.ownerId === viewerId && isCreatureDown(s);
+			fed ||= s.kind === 'moth' && s.beatenSec < 0 && s.ownerId === viewerId && Boolean(s.feeding) && isCreatureDown(s);
 		}
 		this.parts.commit();
 		this.zap.update(dt);
 		this.sparks.update(dt);
+		this.energyCircles.update(dt, (id) => {
+			const v = this.find(id);
+			return v instanceof MothVisual ? v.energyEndpoints : null;
+		});
 
-		// How close to the Power Collector a moth has to be led
+		// Audio cue when a Light Moth attaches to and drains the viewed vehicle's trail
+		if (viewerId !== this.lastAudioViewerId) {
+			this.lastAudioViewerId = viewerId;
+			this.wasMothAttachedToViewer = fed;
+			this.mothAudioPulseTimer = fed ? 0.45 : 0;
+		} else if (fed && !this.wasMothAttachedToViewer) {
+			soundFX.playMothAttachAlert();
+			this.mothAudioPulseTimer = 0.85;
+		} else if (fed) {
+			this.mothAudioPulseTimer -= dt;
+			if (this.mothAudioPulseTimer <= 0) {
+				const limit = ctx.viewer ? ctx.viewer.getTrailLengthLimit() : MAX_TRAIL_LENGTH;
+				const remainingFrac = MathUtils.clamp(
+					(limit - FLOOR_TRAIL_LENGTH) / (MAX_TRAIL_LENGTH - FLOOR_TRAIL_LENGTH),
+					0,
+					1
+				);
+				soundFX.playMothDrainTick(remainingFrac);
+				this.mothAudioPulseTimer = MathUtils.lerp(0.45, 0.9, remainingFrac);
+			}
+		} else {
+			this.mothAudioPulseTimer = 0;
+		}
+		this.wasMothAttachedToViewer = fed;
+
+		// Only show the ring around the Power Collector while a moth is attached to the viewed vehicle's tail
 		const c = POWER_COLLECTORS[round] ?? POWER_COLLECTORS[0];
-		this.collectorMat.opacity = MathUtils.damp(this.collectorMat.opacity, fed ? 0.5 + 0.2 * Math.sin(ctx.time * 5) : 0, 6, dt);
-		this.collectorRing.visible = this.collectorMat.opacity > 0.01;
+		if (!fed) {
+			this.collectorMat.opacity = 0;
+			this.collectorRing.visible = false;
+		} else {
+			this.collectorMat.opacity = MathUtils.damp(this.collectorMat.opacity, 0.5 + 0.2 * Math.sin(ctx.time * 5), 10, dt);
+			this.collectorRing.visible = this.collectorMat.opacity > 0.01;
+		}
 		this.collectorRing.position.x = c.worldX;
 		this.collectorRing.position.z = c.worldZ;
 	}

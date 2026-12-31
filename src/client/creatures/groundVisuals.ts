@@ -89,7 +89,7 @@ export class StriderVisual extends CreatureVisual<StriderState> {
 			this.blips.push(createBlip(0x35ffb0));
 			const marker = new LandingMarker(0x35ffb0);
 			this.markers.push(marker);
-			const mat = createFloorMaterial(0x35ffb0);
+			const mat = createFloorMaterial(0xff6a2a);
 			const loop = new Mesh(sLoopSquare, mat);
 			loop.position.y = 0.1;
 			loop.renderOrder = 3;
@@ -350,15 +350,26 @@ export class CrabVisual extends CreatureVisual<CrabState> {
 		this.model.object.visible = s.ageSec >= s.delaySec;
 
 		// Turn the same way the server does
-		const target = s.targetId > 0 ? ctx.getRider(s.targetId) : null;
+		const distracted = s.baitX !== undefined && s.baitZ !== undefined;
+		const target = !distracted && s.targetId > 0 ? ctx.getRider(s.targetId) : null;
 		let behind = false;
-		if (target && arrival >= 1 && s.beatenSec < 0) {
-			const dx = target.position.x - x;
-			const dz = target.position.z - z;
-			const d = Math.hypot(dx, dz);
-			const want = Math.atan2(dx, dz);
-			behind = d < 20 && Math.abs(angleDelta(s.facing, want)) > CRAB_BACK_ANGLE;
-			if (!(behind && d < 11)) s.facing += MathUtils.clamp(angleDelta(s.facing, want), -CRAB_TURN_RATE * dt, CRAB_TURN_RATE * dt);
+		if (arrival >= 1 && s.beatenSec < 0) {
+			if (distracted) {
+				const want = Math.atan2(s.baitX! - x, s.baitZ! - z);
+				s.facing += MathUtils.clamp(angleDelta(s.facing, want), -CRAB_TURN_RATE * dt, CRAB_TURN_RATE * dt);
+				if (ctx.viewer) {
+					const dx = ctx.viewer.position.x - x;
+					const dz = ctx.viewer.position.z - z;
+					behind = Math.hypot(dx, dz) < 20 && Math.abs(angleDelta(s.facing, Math.atan2(dx, dz))) > CRAB_BACK_ANGLE;
+				}
+			} else if (target) {
+				const dx = target.position.x - x;
+				const dz = target.position.z - z;
+				const d = Math.hypot(dx, dz);
+				const want = Math.atan2(dx, dz);
+				behind = d < 20 && Math.abs(angleDelta(s.facing, want)) > CRAB_BACK_ANGLE;
+				if (!(behind && d < 11)) s.facing += MathUtils.clamp(angleDelta(s.facing, want), -CRAB_TURN_RATE * dt, CRAB_TURN_RATE * dt);
+			}
 		}
 		this.yaw += angleDelta(this.yaw, s.facing) * (1 - Math.exp(-14 * dt));
 		this.exposed = MathUtils.damp(this.exposed, behind ? 1 : 0, 10, dt);

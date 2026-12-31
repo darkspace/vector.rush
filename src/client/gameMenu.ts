@@ -11,8 +11,10 @@ import {
 	DIK_RIGHT,
 	DIK_SPACE,
 	DIK_UP,
+	type InputPromptMode,
 	Keyboard
 } from './input.js';
+import { renderGamepadControlsSvg, renderKeyboardControlsSvg } from './controlsGraphic.js';
 import { soundFX } from './soundFX.js';
 import {
 	DEFAULT_MUSIC_STEP,
@@ -40,6 +42,7 @@ import { edition } from './edition.js';
 import { getOrCreateClientId } from './networkClient.js';
 import { getPlayerTag } from '../shared/playerTag.js';
 import { type PlayStyleWire } from '../shared/protocol.js';
+import { VehiclePreview } from './vehiclePreview.js';
 export type { VehicleSpeedTier, PlayStyleWire };
 
 export interface ColorOption {
@@ -57,8 +60,8 @@ export const VEHICLE_COLORS: ColorOption[] = [
 ];
 
 export const DEFAULT_VEHICLE = 'PROTOTYPE';
-export const VEHICLE_OPTIONS: string[] = ['PROTOTYPE', 'INTERCEPTOR', 'HYPERDRONE', 'HOLOCYCLE', 'SPECTRUM', 'NONE'];
-export const VECTOR_VEHICLE_OPTIONS: string[] = ['PROTOTYPE', 'INTERCEPTOR', 'HYPERDRONE', 'HOLOCYCLE', 'SPECTRUM', 'NONE'];
+export const VEHICLE_OPTIONS: string[] = ['PROTOTYPE', 'INTERCEPTOR', 'HYPERDRONE', 'HOLOCYCLE', 'ROVER', 'SPECTRUM'];
+export const VECTOR_VEHICLE_OPTIONS: string[] = ['PROTOTYPE', 'INTERCEPTOR', 'HYPERDRONE', 'HOLOCYCLE', 'ROVER', 'SPECTRUM'];
 
 export type SessionMode = 'private' | 'public';
 
@@ -174,11 +177,20 @@ const DEFAULT_SFX_STEP = 9;
 
 const MENU_BACK_ARROW_SVG = `<svg class="menu-back-arrow-svg" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="19" y1="12" x2="5" y2="12"></line><polyline points="12 19 5 12 12 5"></polyline></svg>`;
 
+const PLAY_STYLE_DESCRIPTIONS: Record<PlayStyleMode, string> = {
+	GUARDIAN: 'Full autopilot handles safe turns and jumps to help prevent crashes.',
+	'AUTO JUMP': 'Automatically jumps over low obstacles and trails to avoid a crash.',
+	MANUAL: 'Full manual control with no steering or jump assists.'
+};
+
 export class GameMenu {
 	private active = false;
 	private mobileMode = false;
 	private externalInputAvailable = false;
+	private activeInputMode: 'keyboard' | 'gamepad' = 'keyboard';
 	private viewMode: MenuViewMode = 'MAIN';
+	private lastViewMode: MenuViewMode = 'MAIN';
+	private lastSelectedIndex = 0;
 	private activeSessionMode: SessionMode | null = null;
 	private isRoomOwner = false;
 	private sessionPlayerCount = 0;
@@ -195,7 +207,7 @@ export class GameMenu {
 	private activePlayStyle: PlayStyleMode = 'GUARDIAN';
 	private playerName = 'PLAYER 1';
 	private vectorName = 'CPU 1';
-	private vectorVehicleIndex = 0; // 0 = PROTOTYPE, 1 = INTERCEPTOR, 2 = HYPERDRONE, 3 = SPECTRUM, 4 = NONE
+	private vectorVehicleIndex = 0; // 0 = PROTOTYPE, 1 = INTERCEPTOR, 2 = HYPERDRONE, 3 = HOLOCYCLE, 4 = ROVER, 5 = SPECTRUM
 	private vectorColorIndex = -1; // -1 = AUTO, 0..4 = RED, BLUE, YELLOW, PINK, GREEN
 	private musicTrack: MusicTrackId = DEFAULT_MUSIC_TRACK;
 	private musicStep = DEFAULT_MUSIC_STEP;
@@ -209,6 +221,7 @@ export class GameMenu {
 	private overlayElem: HTMLElement | null = null;
 	private optElements: HTMLElement[] = [];
 	private callbacks: GameMenuCallbacks = {};
+	private vehiclePreview: VehiclePreview | null = null;
 
 	constructor(callbacks: GameMenuCallbacks = {}) {
 		this.callbacks = callbacks;
@@ -528,6 +541,20 @@ export class GameMenu {
 		}
 	}
 
+	/** Tracks whether Gamepad or Keyboard is currently active so the Controls screen shows the matching graphic. */
+	public setActiveInputMode(mode: InputPromptMode): void {
+		const next: 'keyboard' | 'gamepad' = mode === 'gamepad' ? 'gamepad' : 'keyboard';
+		if (this.activeInputMode === next) return;
+		this.activeInputMode = next;
+		if (this.active && this.viewMode === 'CONTROLS') {
+			this.renderDOM();
+		}
+	}
+
+	public getActiveInputMode(): 'keyboard' | 'gamepad' {
+		return this.activeInputMode;
+	}
+
 	public getMainMenuItems(): MainMenuItem[] {
 		const inSession = this.hasActiveSession();
 		if (inSession) {
@@ -682,11 +709,17 @@ export class GameMenu {
 			this.spectatedName = '';
 			this.lockedColors = {};
 		}
-		if (!this.canManageBots() && this.viewMode === 'ADD_VECTOR') {
-			this.viewMode = 'MAIN';
-			if (this.overlayElem) {
-				this.overlayElem.classList.remove('options-view');
-				this.overlayElem.classList.remove('add-vector-view');
+		if (!this.canManageBots()) {
+			if (this.lastViewMode === 'ADD_VECTOR') {
+				this.lastViewMode = 'MAIN';
+				this.lastSelectedIndex = 0;
+			}
+			if (this.viewMode === 'ADD_VECTOR') {
+				this.viewMode = 'MAIN';
+				if (this.overlayElem) {
+					this.overlayElem.classList.remove('options-view');
+					this.overlayElem.classList.remove('add-vector-view');
+				}
 			}
 		}
 		if (this.active) {
@@ -766,9 +799,9 @@ export class GameMenu {
 			return items[index]?.disabled ?? false;
 		}
 		if (this.viewMode === 'ADD_VECTOR') {
-			if (index === 0 || index === 2 || index === 3) return true; // Name, Speed (fixed by vehicle), and Play Style are non-editable / disabled
-			if (index >= 5 && index <= 9) {
-				const color = VEHICLE_COLORS[index - 5];
+			if (index === 0) return true; // Name is auto-assigned / non-editable
+			if (index >= 3 && index <= 7) {
+				const color = VEHICLE_COLORS[index - 3];
 				return this.isColorLockedForVector(color.hex);
 			}
 			return false;
@@ -825,7 +858,7 @@ export class GameMenu {
 
 	public getVehicleDisplayName(veh?: string): string {
 		const v = (veh || this.getActiveVehicle()).toUpperCase();
-		if (v === 'NONE') return 'None';
+		if (v === 'ROVER') return 'Rover';
 		if (v === 'INTERCEPTOR') return 'Interceptor';
 		if (v === 'HYPERDRONE') return 'VTOL Drone';
 		if (v === 'HOLOCYCLE') return 'Holo Cycle';
@@ -836,6 +869,7 @@ export class GameMenu {
 	public cycleVehicle(dir = 1): void {
 		this.activeVehicleIndex = (this.activeVehicleIndex + dir + VEHICLE_OPTIONS.length) % VEHICLE_OPTIONS.length;
 		const veh = this.getActiveVehicle();
+		const speedTier = getVehicleSpeedTier(veh);
 		this.savePersistedVehicle(veh);
 		const textEl = document.getElementById('opt-vehicle-text');
 		if (textEl) {
@@ -848,8 +882,25 @@ export class GameMenu {
 		}
 		const spdEl = document.getElementById('opt-speed-text');
 		if (spdEl) {
-			spdEl.textContent = this.getSpeedDisplayName(getVehicleSpeedTier(veh));
+			spdEl.textContent = this.getSpeedDisplayName(speedTier);
 		}
+		const spdGraphicEl = document.getElementById('opt-speed-graphic');
+		if (spdGraphicEl) {
+			spdGraphicEl.innerHTML = this.renderSpeedGraphicHtml(speedTier);
+		}
+		const spdRowEl = document.getElementById('opt-item-1');
+		if (spdRowEl) {
+			spdRowEl.dataset.speedTier = speedTier;
+		}
+		const previewNameEl = document.getElementById('opt-preview-name');
+		if (previewNameEl) {
+			previewNameEl.textContent = this.getVehicleDisplayName(veh).toUpperCase();
+		}
+		const noneBadgeEl = document.getElementById('opt-preview-none-badge');
+		if (noneBadgeEl) {
+			noneBadgeEl.classList.remove('visible');
+		}
+		this.vehiclePreview?.setVehicle(veh, this.getActiveColorHex());
 		soundFX.menuMove();
 		if (this.callbacks.onVehicleSelect) {
 			this.callbacks.onVehicleSelect(veh);
@@ -863,8 +914,53 @@ export class GameMenu {
 	public getSpeedDisplayName(speed?: VehicleSpeedTier): string {
 		const s = speed || this.getActiveSpeed();
 		if (s === 'SLOWER') return 'Slower';
-		if (s === 'HURRY') return 'Hurry';
+		if (s === 'HURRY') return 'Quicker';
 		return 'Standard';
+	}
+
+	public getPlayStyleDescription(style?: PlayStyleMode): string {
+		return PLAY_STYLE_DESCRIPTIONS[style || this.activePlayStyle];
+	}
+
+	private renderSpeedGraphicHtml(speed: VehicleSpeedTier): string {
+		const level = speed === 'SLOWER' ? 1 : speed === 'HURRY' ? 3 : 2;
+		// Needle rotation angle from center (0 deg = straight up Standard, -52 deg = Slower, +52 deg = Quicker)
+		const needleAngle = level === 1 ? -52 : level === 3 ? 52 : 0;
+		const tierClass = level === 1 ? 'tier-slower' : level === 3 ? 'tier-quicker' : 'tier-standard';
+		return `
+			<span class="speed-gauge ${tierClass}">
+				<svg class="speed-dial-svg" viewBox="0 0 36 24" width="32" height="22" aria-hidden="true">
+					<path class="speed-dial-track" d="M 4 20 A 14 14 0 0 1 32 20" fill="none" stroke-width="3" stroke-linecap="round" />
+					<path class="speed-dial-arc speed-arc-1 ${level >= 1 ? 'lit' : ''}" d="M 4 20 A 14 14 0 0 1 11.4 7.6" fill="none" stroke-width="3.2" stroke-linecap="round" />
+					<path class="speed-dial-arc speed-arc-2 ${level >= 2 ? 'lit' : ''}" d="M 13.5 6.7 A 14 14 0 0 1 22.5 6.7" fill="none" stroke-width="3.2" stroke-linecap="round" />
+					<path class="speed-dial-arc speed-arc-3 ${level >= 3 ? 'lit' : ''}" d="M 24.6 7.6 A 14 14 0 0 1 32 20" fill="none" stroke-width="3.2" stroke-linecap="round" />
+					<g class="speed-dial-needle" transform="rotate(${needleAngle} 18 20)">
+						<line x1="18" y1="20" x2="18" y2="7.5" stroke-width="2.2" stroke-linecap="round" />
+					</g>
+					<circle class="speed-dial-hub" cx="18" cy="20" r="2.4" />
+				</svg>
+				<span class="speed-bars" aria-hidden="true">
+					<span class="speed-bar bar-1 ${level >= 1 ? 'lit' : ''}"></span>
+					<span class="speed-bar bar-2 ${level >= 2 ? 'lit' : ''}"></span>
+					<span class="speed-bar bar-3 ${level >= 3 ? 'lit' : ''}"></span>
+				</span>
+			</span>
+		`;
+	}
+
+	private updateOptionsPreviewColor(colorHex: number): void {
+		this.vehiclePreview?.setColor(colorHex);
+		if (typeof document === 'undefined') return;
+		const color = VEHICLE_COLORS.find((c) => c.hex === colorHex) || VEHICLE_COLORS[this.activeColorIndex];
+		if (!color) return;
+		const card = this.overlayElem?.querySelector('.options-showcase-card') as HTMLElement | null;
+		if (card) {
+			card.style.setProperty('--preview-accent', color.css);
+		}
+		const colorNameEl = document.getElementById('opt-preview-color-name');
+		if (colorNameEl) {
+			colorNameEl.textContent = color.name;
+		}
 	}
 
 	private savePersistedPlayStyle(style: PlayStyleMode): void {
@@ -899,6 +995,10 @@ export class GameMenu {
 					valEl.textContent = `◀ ${style} ▶`;
 				}
 			}
+			const descEl = document.getElementById('opt-playstyle-desc');
+			if (descEl) {
+				descEl.textContent = this.getPlayStyleDescription(style);
+			}
 		}
 		if (this.callbacks.onPlayStyleSelect) {
 			this.callbacks.onPlayStyleSelect(style);
@@ -931,6 +1031,7 @@ export class GameMenu {
 			this.savePersistedColor(hex);
 			if (this.viewMode === 'OPTIONS') {
 				this.updateActiveColorVisuals();
+				this.updateOptionsPreviewColor(hex);
 			}
 		}
 	}
@@ -980,14 +1081,40 @@ export class GameMenu {
 		return this.lockedColors[colorHex] || '';
 	}
 
+	private getRestorableViewMode(): MenuViewMode {
+		if (this.lastViewMode === 'OPTIONS') return 'OPTIONS';
+		if (this.lastViewMode === 'GRAPHICS_AUDIO') return 'GRAPHICS_AUDIO';
+		if (this.lastViewMode === 'LEADERBOARD') return 'LEADERBOARD';
+		if (this.lastViewMode === 'CONTROLS' && this.isControlsAvailable()) return 'CONTROLS';
+		if (this.lastViewMode === 'ADD_VECTOR' && this.canManageBots()) return 'ADD_VECTOR';
+		return 'MAIN';
+	}
+
 	public open(force = false): void {
 		if (this.active && !force) return;
 		this.active = true;
-		this.viewMode = 'MAIN';
 		this.enterGridPopupOpen = false;
 		this.leaveConfirmPopupOpen = false;
 		this.commitNameInputIfPresent();
-		this.selectedIndex = 0;
+
+		const resetToMain = force || Boolean(this.menuNotice);
+		if (resetToMain) {
+			this.lastViewMode = 'MAIN';
+			this.lastSelectedIndex = 0;
+		}
+		const targetView: MenuViewMode = resetToMain ? 'MAIN' : this.getRestorableViewMode();
+		this.viewMode = targetView;
+
+		if (targetView === 'ADD_VECTOR') {
+			this.vectorName = this.getNextCpuName();
+			this.selectedIndex = this.lastSelectedIndex >= 0 ? this.lastSelectedIndex : 8;
+		} else if (targetView === 'MAIN') {
+			this.selectedIndex = resetToMain ? 0 : Math.max(0, this.lastSelectedIndex);
+		} else if (targetView === 'LEADERBOARD' || targetView === 'CONTROLS') {
+			this.selectedIndex = 0;
+		} else {
+			this.selectedIndex = Math.max(0, this.lastSelectedIndex);
+		}
 		this.clampSelectionToEnabled();
 		soundFX.menuOpen();
 
@@ -1000,16 +1127,42 @@ export class GameMenu {
 			this.overlayElem.classList.remove('controls-view');
 			this.overlayElem.classList.remove('add-vector-view');
 			this.overlayElem.classList.add('menu-visible');
+
+			if (targetView === 'OPTIONS') {
+				this.overlayElem.classList.add('options-view');
+			} else if (targetView === 'GRAPHICS_AUDIO') {
+				this.overlayElem.classList.add('graphics-audio-view');
+			} else if (targetView === 'LEADERBOARD') {
+				this.overlayElem.classList.add('leaderboard-view');
+			} else if (targetView === 'CONTROLS') {
+				this.overlayElem.classList.add('controls-view');
+			} else if (targetView === 'ADD_VECTOR') {
+				this.overlayElem.classList.add('options-view');
+				this.overlayElem.classList.add('add-vector-view');
+			}
+		}
+		if (this.canvas && targetView !== 'MAIN') {
+			this.canvas.classList.remove('blurred');
 		}
 
 		this.renderDOM();
+
+		if (targetView === 'OPTIONS' && this.callbacks.onOptionsOpen) {
+			this.callbacks.onOptionsOpen();
+		} else if (targetView === 'GRAPHICS_AUDIO' && this.callbacks.onGraphicsAudioOpen) {
+			this.callbacks.onGraphicsAudioOpen();
+		} else if (targetView === 'LEADERBOARD' && this.callbacks.onLeaderboardOpen) {
+			this.callbacks.onLeaderboardOpen();
+		} else if (targetView === 'CONTROLS' && this.callbacks.onControlsOpen) {
+			this.callbacks.onControlsOpen();
+		}
 
 		if (this.callbacks.onOpen) {
 			this.callbacks.onOpen();
 		}
 	}
 
-	public close(silent = false): void {
+	public close(silent = false, rememberView = true): void {
 		if (!this.active) return;
 		if (!silent) soundFX.menuBack();
 		this.enterGridPopupOpen = false;
@@ -1021,8 +1174,16 @@ export class GameMenu {
 		const wasControls = this.viewMode === 'CONTROLS';
 		const wasAddVector = this.viewMode === 'ADD_VECTOR';
 		this.commitNameInputIfPresent();
+		if (rememberView) {
+			this.lastViewMode = this.viewMode;
+			this.lastSelectedIndex = this.selectedIndex;
+		} else {
+			this.lastViewMode = 'MAIN';
+			this.lastSelectedIndex = 0;
+		}
 		this.active = false;
 		this.viewMode = 'MAIN';
+		this.vehiclePreview?.unmount();
 
 		if (this.overlayElem) {
 			this.overlayElem.classList.remove('menu-visible');
@@ -1110,7 +1271,7 @@ export class GameMenu {
 		this.vectorName = this.getNextCpuName();
 		this.vectorVehicleIndex = 0; // PROTOTYPE
 		this.vectorColorIndex = -1; // AUTO
-		this.selectedIndex = 10; // Cursor initially on ADD CPU button
+		this.selectedIndex = 8; // Cursor initially on ADD CPU button
 
 		if (this.overlayElem) {
 			this.overlayElem.classList.remove('menu-hidden');
@@ -1131,7 +1292,7 @@ export class GameMenu {
 
 	public getVectorVehicleDisplayName(veh?: string): string {
 		const v = (veh || VECTOR_VEHICLE_OPTIONS[this.vectorVehicleIndex]).toUpperCase();
-		if (v === 'NONE') return 'None';
+		if (v === 'ROVER') return 'Rover';
 		if (v === 'INTERCEPTOR') return 'Interceptor';
 		if (v === 'HYPERDRONE') return 'VTOL Drone';
 		if (v === 'HOLOCYCLE') return 'Holo Cycle';
@@ -1139,18 +1300,66 @@ export class GameMenu {
 		return 'Prototype';
 	}
 
+	private getVectorPreviewColor(): { hex: number; css: string; label: string; isAuto: boolean } {
+		if (this.vectorColorIndex >= 0 && this.vectorColorIndex < VEHICLE_COLORS.length) {
+			const c = VEHICLE_COLORS[this.vectorColorIndex];
+			return { hex: c.hex, css: c.css, label: c.name, isAuto: false };
+		}
+		const firstFree = VEHICLE_COLORS.find((c) => !this.isColorLockedForVector(c.hex));
+		if (firstFree) {
+			return { hex: firstFree.hex, css: '#00e5ff', label: 'AUTO', isAuto: true };
+		}
+		return { hex: 0x00e5ff, css: '#00e5ff', label: 'AUTO', isAuto: true };
+	}
+
+	private updateVectorPreviewColor(): void {
+		const info = this.getVectorPreviewColor();
+		this.vehiclePreview?.setColor(info.hex);
+		if (typeof document === 'undefined') return;
+		const card = this.overlayElem?.querySelector('.add-vector-showcase-card') as HTMLElement | null;
+		if (card) {
+			card.style.setProperty('--preview-accent', info.css);
+		}
+		const colorNameEl = document.getElementById('vector-preview-color-name');
+		if (colorNameEl) {
+			colorNameEl.textContent = info.label;
+		}
+		const dotEl = document.getElementById('vector-preview-color-dot');
+		if (dotEl) {
+			dotEl.classList.toggle('is-auto', info.isAuto);
+		}
+	}
+
 	public cycleVectorVehicle(dir = 1): void {
 		this.vectorVehicleIndex =
 			(this.vectorVehicleIndex + dir + VECTOR_VEHICLE_OPTIONS.length) % VECTOR_VEHICLE_OPTIONS.length;
 		const veh = VECTOR_VEHICLE_OPTIONS[this.vectorVehicleIndex];
+		const speedTier = getVehicleSpeedTier(veh);
 		const textEl = document.getElementById('vector-vehicle-text');
 		if (textEl) {
 			textEl.textContent = this.getVectorVehicleDisplayName(veh);
 		}
 		const spdEl = document.getElementById('vector-speed-text');
 		if (spdEl) {
-			spdEl.textContent = this.getSpeedDisplayName(getVehicleSpeedTier(veh));
+			spdEl.textContent = this.getSpeedDisplayName(speedTier);
 		}
+		const spdGraphicEl = document.getElementById('vector-speed-graphic');
+		if (spdGraphicEl) {
+			spdGraphicEl.innerHTML = this.renderSpeedGraphicHtml(speedTier);
+		}
+		const spdRowEl = document.getElementById('vector-opt-item-1');
+		if (spdRowEl) {
+			spdRowEl.dataset.speedTier = speedTier;
+		}
+		const previewNameEl = document.getElementById('vector-preview-name');
+		if (previewNameEl) {
+			previewNameEl.textContent = this.getVectorVehicleDisplayName(veh).toUpperCase();
+		}
+		const noneBadgeEl = document.getElementById('vector-preview-none-badge');
+		if (noneBadgeEl) {
+			noneBadgeEl.classList.remove('visible');
+		}
+		this.vehiclePreview?.setVehicle(veh, this.getVectorPreviewColor().hex);
 		soundFX.menuMove();
 	}
 
@@ -1186,6 +1395,7 @@ export class GameMenu {
 				badgeEl.style.textShadow = `0 0 4px ${color.css}, 0 0 10px ${color.css}`;
 			}
 		}
+		this.updateVectorPreviewColor();
 	}
 
 	private confirmAddVector(): void {
@@ -1201,7 +1411,7 @@ export class GameMenu {
 			vehicle: vehOpt,
 			color: this.vectorColorIndex === -1 ? undefined : VEHICLE_COLORS[this.vectorColorIndex].hex
 		};
-		this.close(true);
+		this.close(true, false);
 		this.selectedIndex = 1;
 		if (this.callbacks.onAddVector) {
 			this.callbacks.onAddVector(config);
@@ -1315,6 +1525,8 @@ export class GameMenu {
 		const wasAddVector = this.viewMode === 'ADD_VECTOR';
 		this.commitNameInputIfPresent();
 		this.viewMode = 'MAIN';
+		this.lastViewMode = 'MAIN';
+		this.vehiclePreview?.unmount();
 
 		const targetId: MainMenuActionId | null = wasAddVector
 			? 'add_cpu'
@@ -1391,7 +1603,7 @@ export class GameMenu {
 			return this.getMainMenuItems().length;
 		}
 		if (this.viewMode === 'OPTIONS') return 9;
-		if (this.viewMode === 'ADD_VECTOR') return 12;
+		if (this.viewMode === 'ADD_VECTOR') return 10;
 		if (this.viewMode === 'CONTROLS') return 1;
 		if (this.viewMode === 'GRAPHICS_AUDIO') return 7;
 		if (this.viewMode === 'LEADERBOARD') return 1;
@@ -1515,7 +1727,7 @@ export class GameMenu {
 			this.viewMode === 'CONTROLS' ||
 			(this.viewMode === 'OPTIONS' && this.selectedIndex === 8) ||
 			(this.viewMode === 'GRAPHICS_AUDIO' && this.selectedIndex === 6) ||
-			(this.viewMode === 'ADD_VECTOR' && this.selectedIndex === 11);
+			(this.viewMode === 'ADD_VECTOR' && this.selectedIndex === 9);
 		if (!isBackItem) {
 			soundFX.menuSelect();
 		}
@@ -1622,6 +1834,7 @@ export class GameMenu {
 				}
 				this.savePersistedColor(colorHex);
 				this.updateActiveColorVisuals();
+				this.updateOptionsPreviewColor(colorHex);
 				if (this.callbacks.onColorSelect) {
 					this.callbacks.onColorSelect(colorHex);
 				}
@@ -1629,22 +1842,22 @@ export class GameMenu {
 				this.backToMain();
 			}
 		} else if (this.viewMode === 'ADD_VECTOR') {
-			// 0 = Name (disabled), 1 = Vehicle, 2 = Speed (disabled), 3 = Play Style (disabled), 4 = AUTO color, 5..9 = Colors, 10 = Add CPU, 11 = Cancel
+			// 0 = Name (disabled), 1 = Vehicle + Speed, 2 = AUTO color, 3..7 = Colors, 8 = Add CPU, 9 = Cancel
 			if (this.selectedIndex === 1) {
 				this.cycleVectorVehicle(1);
-			} else if (this.selectedIndex === 4) {
+			} else if (this.selectedIndex === 2) {
 				this.vectorColorIndex = -1;
 				this.updateActiveVectorColorVisuals();
-			} else if (this.selectedIndex >= 5 && this.selectedIndex <= 9) {
-				const colorIdx = this.selectedIndex - 5;
+			} else if (this.selectedIndex >= 3 && this.selectedIndex <= 7) {
+				const colorIdx = this.selectedIndex - 3;
 				const colorHex = VEHICLE_COLORS[colorIdx].hex;
 				if (!this.isColorLockedForVector(colorHex)) {
 					this.vectorColorIndex = colorIdx;
 					this.updateActiveVectorColorVisuals();
 				}
-			} else if (this.selectedIndex === 10) {
+			} else if (this.selectedIndex === 8) {
 				this.confirmAddVector();
-			} else if (this.selectedIndex === 11) {
+			} else if (this.selectedIndex === 9) {
 				this.backToMain();
 			}
 		}
@@ -1807,6 +2020,10 @@ export class GameMenu {
 
 	private renderDOM(): void {
 		if (!this.overlayElem) return;
+
+		if (!this.active || (this.viewMode !== 'OPTIONS' && this.viewMode !== 'ADD_VECTOR')) {
+			this.vehiclePreview?.unmount();
+		}
 
 		if (this.viewMode === 'MAIN') {
 			const mainItems = this.getMainMenuItems();
@@ -2101,139 +2318,26 @@ export class GameMenu {
 				});
 			});
 		} else if (this.viewMode === 'CONTROLS') {
+			const isGamepad = this.activeInputMode === 'gamepad';
+			const deviceLabel = isGamepad ? 'GAMEPAD' : 'KEYBOARD';
+			const diagramHtml = isGamepad
+				? renderGamepadControlsSvg()
+				: renderKeyboardControlsSvg(edition.hasChat);
+			const tipText = isGamepad
+				? 'In Overhead view, Left Stick or D-Pad steers directly. Left / Right switches player while spectating.'
+				: 'In Overhead view, Arrow keys steer directly. Left / Right switches player while spectating.';
+
 			this.overlayElem.innerHTML = `
-				<div class="menu-card controls-card">
+				<div class="menu-card controls-card controls-graphic-card" data-input-mode="${this.activeInputMode}">
 					<button id="ctrl-back-item" type="button" class="menu-back-arrow selected" aria-label="Back">${MENU_BACK_ARROW_SVG}</button>
-					<h1 class="neon-title">CONTROLS</h1>
-					<div class="controls-content">
-						<div class="controls-section">
-							<div class="controls-section-title">DRIVING &amp; VEHICLE</div>
-							<div class="controls-table">
-								<div class="ctrl-row ctrl-header">
-									<span class="ctrl-action">ACTION</span>
-									<span class="ctrl-keys">KEYBOARD</span>
-									<span class="ctrl-gamepad">GAMEPAD</span>
-								</div>
-								<div class="ctrl-row">
-									<span class="ctrl-action">Steer (Chase / Drone)</span>
-									<span class="ctrl-keys"><kbd>←</kbd> / <kbd>→</kbd></span>
-									<span class="ctrl-gamepad"><kbd>Left Stick</kbd> / <kbd>D-Pad</kbd></span>
-								</div>
-								<div class="ctrl-row">
-									<span class="ctrl-action">Steer (Overhead View)</span>
-									<span class="ctrl-keys"><kbd>↑</kbd> <kbd>↓</kbd> <kbd>←</kbd> <kbd>→</kbd></span>
-									<span class="ctrl-gamepad"><kbd>Left Stick</kbd> / <kbd>D-Pad</kbd></span>
-								</div>
-								<div class="ctrl-row">
-									<span class="ctrl-action">Accelerate / Speed Up</span>
-									<span class="ctrl-keys"><kbd>↑</kbd> <span class="hold-badge">(Hold)</span></span>
-									<span class="ctrl-gamepad"><kbd>RT</kbd> or <kbd>D-Pad Up</kbd> <span class="hold-badge">(Hold)</span></span>
-								</div>
-								<div class="ctrl-row">
-									<span class="ctrl-action">Brake / Slowdown</span>
-									<span class="ctrl-keys"><kbd>↓</kbd> <span class="hold-badge">(Hold)</span></span>
-									<span class="ctrl-gamepad"><kbd>LT</kbd> or <kbd>D-Pad Down</kbd> <span class="hold-badge">(Hold)</span></span>
-								</div>
-								<div class="ctrl-row">
-									<span class="ctrl-action">Jump / Leap</span>
-									<span class="ctrl-keys"><kbd>Space</kbd></span>
-									<span class="ctrl-gamepad"><kbd>A Button</kbd></span>
-								</div>
-								<div class="ctrl-row">
-									<span class="ctrl-action">Strafe Turn / Jump</span>
-									<span class="ctrl-keys"><kbd>Shift</kbd> <span class="hold-badge">(Hold)</span> + <kbd>←</kbd> / <kbd>→</kbd></span>
-									<span class="ctrl-gamepad"><kbd>X Button</kbd> <span class="hold-badge">(Hold)</span> + <kbd>Turn</kbd></span>
-								</div>
-								<div class="ctrl-row">
-									<span class="ctrl-action">Realtime Rewind</span>
-									<span class="ctrl-keys"><kbd>↓</kbd> <span class="hold-badge">(Hold)</span></span>
-									<span class="ctrl-gamepad"><kbd>LT</kbd> or <kbd>D-Pad Down</kbd> <span class="hold-badge">(Hold)</span></span>
-								</div>
-								<div class="ctrl-row">
-									<span class="ctrl-action">Respawn / Skip Intro</span>
-									<span class="ctrl-keys"><kbd>Space</kbd> or <kbd>Enter</kbd></span>
-									<span class="ctrl-gamepad"><kbd>A Button</kbd></span>
-								</div>
-							</div>
-						</div>
-
-						<div class="controls-section">
-							<div class="controls-section-title">CAMERA &amp; SPECTATING</div>
-							<div class="controls-table">
-								<div class="ctrl-row ctrl-header">
-									<span class="ctrl-action">ACTION</span>
-									<span class="ctrl-keys">KEYBOARD</span>
-									<span class="ctrl-gamepad">GAMEPAD</span>
-								</div>
-								<div class="ctrl-row">
-									<span class="ctrl-action">Cycle Camera Mode</span>
-									<span class="ctrl-keys"><kbd>&lt;</kbd> / <kbd>&gt;</kbd></span>
-									<span class="ctrl-gamepad"><kbd>LB</kbd> / <kbd>RB</kbd></span>
-								</div>
-								<div class="ctrl-row">
-									<span class="ctrl-action">Switch Vector (Spectate)</span>
-									<span class="ctrl-keys"><kbd>←</kbd> / <kbd>→</kbd></span>
-									<span class="ctrl-gamepad"><kbd>D-Pad Left / Right</kbd></span>
-								</div>
-								<div class="ctrl-row">
-									<span class="ctrl-action">Respawn / Drive (Spectate)</span>
-									<span class="ctrl-keys"><kbd>Space</kbd></span>
-									<span class="ctrl-gamepad"><kbd>A Button</kbd></span>
-								</div>
-							</div>
-						</div>
-
-						<div class="controls-section">
-							<div class="controls-section-title">INTERFACE &amp; SYSTEM</div>
-							<div class="controls-table">
-								<div class="ctrl-row ctrl-header">
-									<span class="ctrl-action">ACTION</span>
-									<span class="ctrl-keys">KEYBOARD</span>
-									<span class="ctrl-gamepad">GAMEPAD</span>
-								</div>
-								<div class="ctrl-row">
-									<span class="ctrl-action">Pause / Main Menu</span>
-									<span class="ctrl-keys"><kbd>Esc</kbd></span>
-									<span class="ctrl-gamepad"><kbd>Start</kbd> or <kbd>B Button</kbd></span>
-								</div>
-								<div class="ctrl-row">
-									<span class="ctrl-action">Menu Navigation</span>
-									<span class="ctrl-keys"><kbd>↑</kbd> <kbd>↓</kbd> <kbd>←</kbd> <kbd>→</kbd></span>
-									<span class="ctrl-gamepad"><kbd>D-Pad</kbd> / <kbd>Left Stick</kbd></span>
-								</div>
-								<div class="ctrl-row">
-									<span class="ctrl-action">Menu Select / Confirm</span>
-									<span class="ctrl-keys"><kbd>Enter</kbd> or <kbd>Space</kbd></span>
-									<span class="ctrl-gamepad"><kbd>A Button</kbd></span>
-								</div>
-								<div class="ctrl-row">
-									<span class="ctrl-action">Menu Back / Close</span>
-									<span class="ctrl-keys"><kbd>Esc</kbd></span>
-									<span class="ctrl-gamepad"><kbd>B Button</kbd></span>
-								</div>
-								${edition.hasChat ? `<div class="ctrl-row">
-									<span class="ctrl-action">In-Game Chat</span>
-									<span class="ctrl-keys"><kbd>Enter</kbd></span>
-									<span class="ctrl-gamepad">—</span>
-								</div>` : ''}
-								<div class="ctrl-row">
-									<span class="ctrl-action">Toggle Fullscreen</span>
-									<span class="ctrl-keys"><kbd>F11</kbd> or <kbd>Alt</kbd> + <kbd>Enter</kbd></span>
-									<span class="ctrl-gamepad">—</span>
-								</div>
-								<div class="ctrl-row">
-									<span class="ctrl-action">Toggle FPS Display</span>
-									<span class="ctrl-keys"><kbd>F</kbd></span>
-									<span class="ctrl-gamepad">—</span>
-								</div>
-								<div class="ctrl-row">
-									<span class="ctrl-action">Capture Screenshot</span>
-									<span class="ctrl-keys"><kbd>S</kbd></span>
-									<span class="ctrl-gamepad">—</span>
-								</div>
-							</div>
-						</div>
+					<div class="controls-header-bar">
+						<h1 class="neon-title">CONTROLS</h1>
+						<span id="controls-device-badge" class="controls-device-badge">${deviceLabel}</span>
 					</div>
+					<div class="controls-stage">
+						${diagramHtml}
+					</div>
+					<div class="controls-footer-tip">${tipText}</div>
 				</div>
 			`;
 
@@ -2252,55 +2356,99 @@ export class GameMenu {
 				});
 			});
 		} else if (this.viewMode === 'OPTIONS') {
-			// OPTIONS view
-			let itemsHtml = `
+			// OPTIONS view (overhauled showcase layout with embedded live 3D vehicle preview)
+			const activeVehicle = this.getActiveVehicle();
+			const activeSpeed = this.getActiveSpeed();
+			const activeColor = VEHICLE_COLORS[this.activeColorIndex] || VEHICLE_COLORS[0];
+
+			const fieldsHtml = `
 				<li id="opt-item-0" class="neon-item option-row-item">
 					<span class="neon-cursor">   </span>
 					<span class="opt-label">NAME:</span>
 					<input id="player-name-input" class="neon-text-input" type="text" maxlength="16" value="${this.playerName}" autocomplete="off" spellcheck="false" />
 				</li>
-				<li id="opt-item-1" class="neon-item option-row-item">
-					<span class="neon-cursor">   </span>
-					<span class="opt-label">VEHICLE:</span>
-					<span class="opt-value" id="opt-vehicle-val"><span class="vol-arrow" data-opt-field="vehicle" data-dir="-1">&#9664;</span> <span id="opt-vehicle-text">${this.getVehicleDisplayName(this.getActiveVehicle())}</span> <span class="vol-arrow" data-opt-field="vehicle" data-dir="1">&#9654;</span></span>
+				<li id="opt-item-1" class="neon-item option-row-item vehicle-speed-row" data-speed-tier="${activeSpeed}">
+					<div class="vehicle-row-top">
+						<span class="neon-cursor">   </span>
+						<span class="opt-label">VEHICLE:</span>
+						<span class="opt-value" id="opt-vehicle-val"><span class="vol-arrow" data-opt-field="vehicle" data-dir="-1">&#9664;</span> <span id="opt-vehicle-text">${this.getVehicleDisplayName(activeVehicle)}</span> <span class="vol-arrow" data-opt-field="vehicle" data-dir="1">&#9654;</span></span>
+					</div>
+					<div class="vehicle-speed-subrow">
+						<span class="opt-sublabel">SPEED:</span>
+						<span class="opt-value speed-value-wrap" id="opt-speed-val">
+							<span id="opt-speed-graphic" class="speed-graphic" aria-hidden="true">${this.renderSpeedGraphicHtml(activeSpeed)}</span>
+							<span id="opt-speed-text" class="speed-text">${this.getSpeedDisplayName(activeSpeed)}</span>
+						</span>
+					</div>
 				</li>
-				<li id="opt-speed-info" class="neon-item option-row-item speed-info-row">
-					<span class="neon-cursor">   </span>
-					<span class="opt-label">SPEED:</span>
-					<span class="opt-value" id="opt-speed-val"><span class="vol-arrow vol-arrow-spacer" aria-hidden="true">&#9664;</span> <span id="opt-speed-text">${this.getSpeedDisplayName(this.getActiveSpeed())}</span> <span class="vol-arrow vol-arrow-spacer" aria-hidden="true">&#9654;</span></span>
-				</li>
-				<li id="opt-item-2" class="neon-item option-row-item">
-					<span class="neon-cursor">   </span>
-					<span class="opt-label">PLAY STYLE:</span>
-					<span class="opt-value" id="opt-playstyle-val"><span class="vol-arrow" data-opt-field="playstyle" data-dir="-1">&#9664;</span> <span id="opt-playstyle-text">${this.activePlayStyle}</span> <span class="vol-arrow" data-opt-field="playstyle" data-dir="1">&#9654;</span></span>
+				<li id="opt-item-2" class="neon-item option-row-item playstyle-row">
+					<div class="playstyle-row-top">
+						<span class="neon-cursor">   </span>
+						<span class="opt-label">PLAY STYLE:</span>
+						<span class="opt-value" id="opt-playstyle-val"><span class="vol-arrow" data-opt-field="playstyle" data-dir="-1">&#9664;</span> <span id="opt-playstyle-text">${this.activePlayStyle}</span> <span class="vol-arrow" data-opt-field="playstyle" data-dir="1">&#9654;</span></span>
+					</div>
+					<div id="opt-playstyle-desc" class="playstyle-desc">${this.getPlayStyleDescription(this.activePlayStyle)}</div>
 				</li>
 			`;
 
+			let colorTilesHtml = '';
 			VEHICLE_COLORS.forEach((color, i) => {
 				const isSelf = i === this.activeColorIndex;
 				const isOther = this.isColorLockedByOther(color.hex);
 				const lockerName = isSelf ? ((this.playerName && this.playerName.trim()) || 'PLAYER 1') : (isOther ? this.lockedColors[color.hex] : '');
 				const optIdx = 3 + i;
-				itemsHtml += `
-					<li id="color-opt-${i}" data-opt-index="${optIdx}" class="neon-item color-item ${isSelf ? 'active-color' : ''} ${isOther ? 'color-locked' : ''}">
-						<span class="neon-cursor">   </span>
-						<span class="color-swatch" style="background-color: ${color.css}; box-shadow: 0 0 10px ${color.css};"></span>
+				colorTilesHtml += `
+					<li id="color-opt-${i}" data-opt-index="${optIdx}" class="neon-item color-item color-tile ${isSelf ? 'active-color' : ''} ${isOther ? 'color-locked' : ''}" style="--swatch-color: ${color.css};">
+						<span class="color-swatch" style="background-color: ${color.css}; box-shadow: 0 0 18px ${color.css};">
+							<span class="color-check">&#10003;</span>
+						</span>
 						<span class="color-name">${color.name}</span>
 						<span class="color-locked-badge" style="color: ${color.css}; text-shadow: 0 0 4px ${color.css}, 0 0 10px ${color.css};">${lockerName || ''}</span>
-						<span class="color-check">&#10003;</span>
 					</li>
 				`;
 			});
 
 			this.overlayElem.innerHTML = `
-				<div class="menu-card options-card">
+				<div class="menu-card options-card options-showcase-card" style="--preview-accent: ${activeColor.css};">
 					<button id="opt-item-8" type="button" class="menu-back-arrow" aria-label="Back">${MENU_BACK_ARROW_SVG}</button>
 					<h1 class="neon-title">OPTIONS</h1>
-					<ul class="menu-list">
-						${itemsHtml}
-					</ul>
+					<div class="options-layout">
+						<div class="options-preview-panel">
+							<div class="options-preview-header">
+								<span class="options-preview-kicker">VEHICLE PREVIEW</span>
+								<span id="opt-preview-name" class="options-preview-name">${this.getVehicleDisplayName(activeVehicle).toUpperCase()}</span>
+							</div>
+							<div id="options-vehicle-stage" class="options-vehicle-stage"></div>
+							<div class="options-preview-footer">
+								<span class="options-preview-hint">${this.mobileMode ? 'SWIPE TO ROTATE' : 'DRAG TO ROTATE'}</span>
+								<span class="options-preview-color-pill">
+									<span class="preview-color-dot"></span>
+									<span id="opt-preview-color-name">${activeColor.name}</span>
+								</span>
+							</div>
+						</div>
+						<div class="options-controls-panel">
+							<ul class="menu-list options-fields-list">
+								${fieldsHtml}
+							</ul>
+							<div class="options-color-section">
+								<div class="options-section-label">COLOR</div>
+								<ul class="menu-list options-color-grid">
+									${colorTilesHtml}
+								</ul>
+							</div>
+						</div>
+					</div>
 				</div>
 			`;
+
+			const stageEl = this.overlayElem.querySelector('#options-vehicle-stage') as HTMLElement | null;
+			if (stageEl && this.active) {
+				if (!this.vehiclePreview) {
+					this.vehiclePreview = new VehiclePreview();
+				}
+				this.vehiclePreview.mount(stageEl, activeVehicle, activeColor.hex);
+			}
 
 			this.optElements = [
 				this.overlayElem.querySelector('#opt-item-0') as HTMLElement,
@@ -2381,33 +2529,39 @@ export class GameMenu {
 			}
 		} else if (this.viewMode === 'ADD_VECTOR') {
 			this.vectorName = this.getNextCpuName();
-			let itemsHtml = `
-				<li id="vector-opt-item-0" class="neon-item option-row-item disabled">
+			const activeVectorVehicle = VECTOR_VEHICLE_OPTIONS[this.vectorVehicleIndex] || DEFAULT_VEHICLE;
+			const activeVectorSpeed = getVehicleSpeedTier(activeVectorVehicle);
+			const previewColor = this.getVectorPreviewColor();
+
+			const fieldsHtml = `
+				<li id="vector-opt-item-0" class="neon-item option-row-item disabled vector-readonly-row">
 					<span class="neon-cursor">   </span>
 					<span class="opt-label">NAME:</span>
-					<span class="opt-value" id="vector-name-val" style="color: #556677; text-shadow: none;">${this.vectorName}</span>
+					<span class="opt-value vector-name-value" id="vector-name-val">${this.vectorName}</span>
 				</li>
-				<li id="vector-opt-item-1" class="neon-item option-row-item">
-					<span class="neon-cursor">   </span>
-					<span class="opt-label">VEHICLE:</span>
-					<span class="opt-value" id="vector-opt-vehicle-val"><span class="vol-arrow" data-veh-dir="-1">&#9664;</span> <span id="vector-vehicle-text">${this.getVectorVehicleDisplayName()}</span> <span class="vol-arrow" data-veh-dir="1">&#9654;</span></span>
+				<li id="vector-opt-item-1" class="neon-item option-row-item vehicle-speed-row" data-speed-tier="${activeVectorSpeed}">
+					<div class="vehicle-row-top">
+						<span class="neon-cursor">   </span>
+						<span class="opt-label">VEHICLE:</span>
+						<span class="opt-value" id="vector-opt-vehicle-val"><span class="vol-arrow" data-veh-dir="-1">&#9664;</span> <span id="vector-vehicle-text">${this.getVectorVehicleDisplayName(activeVectorVehicle)}</span> <span class="vol-arrow" data-veh-dir="1">&#9654;</span></span>
+					</div>
+					<div class="vehicle-speed-subrow">
+						<span class="opt-sublabel">SPEED:</span>
+						<span class="opt-value speed-value-wrap" id="vector-opt-speed-val">
+							<span id="vector-speed-graphic" class="speed-graphic" aria-hidden="true">${this.renderSpeedGraphicHtml(activeVectorSpeed)}</span>
+							<span id="vector-speed-text" class="speed-text">${this.getSpeedDisplayName(activeVectorSpeed)}</span>
+						</span>
+					</div>
 				</li>
-				<li id="vector-opt-item-2" class="neon-item option-row-item disabled speed-info-row">
-					<span class="neon-cursor">   </span>
-					<span class="opt-label">SPEED:</span>
-					<span class="opt-value" id="vector-opt-speed-val"><span class="vol-arrow vol-arrow-spacer" aria-hidden="true">&#9664;</span> <span id="vector-speed-text">${this.getSpeedDisplayName(getVehicleSpeedTier(VECTOR_VEHICLE_OPTIONS[this.vectorVehicleIndex]))}</span> <span class="vol-arrow vol-arrow-spacer" aria-hidden="true">&#9654;</span></span>
-				</li>
-				<li id="vector-opt-item-3" class="neon-item option-row-item disabled">
-					<span class="neon-cursor">   </span>
-					<span class="opt-label">PLAY STYLE:</span>
-					<span class="opt-value" id="vector-opt-playstyle-val" style="color: #556677; text-shadow: none;">◀ MANUAL ▶</span>
-				</li>
-				<li id="vector-color-opt-auto" data-opt-index="4" class="neon-item color-item ${this.vectorColorIndex === -1 ? 'active-color' : ''}">
-					<span class="neon-cursor">   </span>
-					<span class="color-swatch" style="background: linear-gradient(135deg, #00f0ff, #ff00ea); box-shadow: 0 0 10px rgba(0, 240, 255, 0.6);"></span>
+			`;
+
+			let colorTilesHtml = `
+				<li id="vector-color-opt-auto" data-opt-index="2" class="neon-item color-item color-tile ${this.vectorColorIndex === -1 ? 'active-color' : ''}" style="--swatch-color: #00e5ff;">
+					<span class="color-swatch vector-auto-swatch">
+						<span class="color-check">&#10003;</span>
+					</span>
 					<span class="color-name">AUTO</span>
 					<span class="color-locked-badge"></span>
-					<span class="color-check">&#10003;</span>
 				</li>
 			`;
 
@@ -2415,39 +2569,68 @@ export class GameMenu {
 				const isActive = this.vectorColorIndex === i;
 				const lockedBy = this.getColorLockerForVector(color.hex);
 				const isLocked = Boolean(lockedBy);
-				const optIdx = 5 + i;
-				itemsHtml += `
-					<li id="vector-color-opt-${i}" data-opt-index="${optIdx}" class="neon-item color-item ${isActive ? 'active-color' : ''} ${isLocked ? 'color-locked disabled' : ''}">
-						<span class="neon-cursor">   </span>
-						<span class="color-swatch" style="background-color: ${color.css}; box-shadow: 0 0 10px ${color.css};"></span>
+				const optIdx = 3 + i;
+				colorTilesHtml += `
+					<li id="vector-color-opt-${i}" data-opt-index="${optIdx}" class="neon-item color-item color-tile ${isActive ? 'active-color' : ''} ${isLocked ? 'color-locked disabled' : ''}" style="--swatch-color: ${color.css};">
+						<span class="color-swatch" style="background-color: ${color.css}; box-shadow: 0 0 18px ${color.css};">
+							<span class="color-check">&#10003;</span>
+						</span>
 						<span class="color-name">${color.name}</span>
 						<span class="color-locked-badge" style="color: ${color.css}; text-shadow: 0 0 4px ${color.css}, 0 0 10px ${color.css};">${lockedBy || ''}</span>
-						<span class="color-check">&#10003;</span>
 					</li>
 				`;
 			});
 
-			itemsHtml += `
-				<li id="vector-btn-add" class="neon-item vector-add-btn">
-					<span class="neon-cursor">   </span>ADD CPU
-				</li>
-			`;
-
 			this.overlayElem.innerHTML = `
-				<div class="menu-card options-card add-vector-card">
+				<div class="menu-card options-card options-showcase-card add-vector-card add-vector-showcase-card" style="--preview-accent: ${previewColor.css};">
 					<button id="vector-btn-cancel" type="button" class="menu-back-arrow" aria-label="Back">${MENU_BACK_ARROW_SVG}</button>
 					<h1 class="neon-title">ADD CPU</h1>
-					<ul class="menu-list">
-						${itemsHtml}
-					</ul>
+					<div class="options-layout">
+						<div class="options-preview-panel">
+							<div class="options-preview-header">
+								<span class="options-preview-kicker">CPU PREVIEW</span>
+								<span id="vector-preview-name" class="options-preview-name">${this.getVectorVehicleDisplayName(activeVectorVehicle).toUpperCase()}</span>
+							</div>
+							<div id="vector-vehicle-stage" class="options-vehicle-stage"></div>
+							<div class="options-preview-footer">
+								<span class="options-preview-hint">${this.mobileMode ? 'SWIPE TO ROTATE' : 'DRAG TO ROTATE'}</span>
+								<span class="options-preview-color-pill">
+									<span id="vector-preview-color-dot" class="preview-color-dot${previewColor.isAuto ? ' is-auto' : ''}"></span>
+									<span id="vector-preview-color-name">${previewColor.label}</span>
+								</span>
+							</div>
+						</div>
+						<div class="options-controls-panel">
+							<ul class="menu-list options-fields-list">
+								${fieldsHtml}
+							</ul>
+							<div class="options-color-section">
+								<div class="options-section-label">COLOR</div>
+								<ul class="menu-list options-color-grid vector-color-grid">
+									${colorTilesHtml}
+								</ul>
+							</div>
+							<ul class="menu-list vector-action-list">
+								<li id="vector-btn-add" class="neon-item vector-add-btn">
+									<span class="neon-cursor">   </span>ADD CPU
+								</li>
+							</ul>
+						</div>
+					</div>
 				</div>
 			`;
+
+			const stageEl = this.overlayElem.querySelector('#vector-vehicle-stage') as HTMLElement | null;
+			if (stageEl && this.active) {
+				if (!this.vehiclePreview) {
+					this.vehiclePreview = new VehiclePreview();
+				}
+				this.vehiclePreview.mount(stageEl, activeVectorVehicle, previewColor.hex);
+			}
 
 			this.optElements = [
 				this.overlayElem.querySelector('#vector-opt-item-0') as HTMLElement,
 				this.overlayElem.querySelector('#vector-opt-item-1') as HTMLElement,
-				this.overlayElem.querySelector('#vector-opt-item-2') as HTMLElement,
-				this.overlayElem.querySelector('#vector-opt-item-3') as HTMLElement,
 				this.overlayElem.querySelector('#vector-color-opt-auto') as HTMLElement,
 				this.overlayElem.querySelector('#vector-color-opt-0') as HTMLElement,
 				this.overlayElem.querySelector('#vector-color-opt-1') as HTMLElement,

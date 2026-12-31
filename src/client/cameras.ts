@@ -31,6 +31,9 @@ import {
 	MINIGAME_INTRO_FLY_TO_DURATION,
 	PLAYER_BOOST_MULTIPLIER,
 	REACTOR_PHASE,
+	SEEKER_CINEMATIC_DURATION_SEC,
+	SEEKER_CINEMATIC_GROW_SEC,
+	SEEKER_CINEMATIC_RETURN_SEC,
 	SPEEDPAD_BOOST_MULTIPLIER,
 	SPEED_TIERS,
 	SQUARE_POWERUP_DURATION,
@@ -68,33 +71,47 @@ export interface MinigameDroneTarget {
 	collectorZ?: number;
 }
 
+export interface SeekerCameraPose {
+	/** World position of the Seeker's body root. */
+	readonly position: Vector3;
+	/** World velocity of the Seeker. */
+	readonly velocity: Vector3;
+	/** Seeker heading yaw (radians). */
+	yaw: number;
+	/** Seeker flight pitch (radians). */
+	pitch: number;
+	/** Seeker flight roll/bank (radians). */
+	bank: number;
+	/** Current distance behind the rider along the path. */
+	gap: number;
+	/** Current lateral offset from the rider's path. */
+	lateral: number;
+}
+
 export enum CAMERA_MODE {
 	FRONT_VIEW = 0,
-	CLOSE_FOLLOW = 1,
-	FAR_FOLLOW = 2,
-	OVERHEAD = 3,
-	CITY_VIEW = 4
+	FAR_FOLLOW = 1,
+	OVERHEAD = 2,
+	SEEKER_VIEW = 3
 }
 
 export function getCameraModeName(mode: CAMERA_MODE): string {
 	switch (mode) {
 		case CAMERA_MODE.FRONT_VIEW:
 			return 'Drone View';
-		case CAMERA_MODE.CLOSE_FOLLOW:
-			return 'Close Follow';
 		case CAMERA_MODE.FAR_FOLLOW:
 			return 'Far Follow';
 		case CAMERA_MODE.OVERHEAD:
 			return 'Overhead';
-		case CAMERA_MODE.CITY_VIEW:
-			return 'Block View';
+		case CAMERA_MODE.SEEKER_VIEW:
+			return 'Seeker View';
 		default:
 			return String(mode);
 	}
 }
 
 // Materialization camera sweep parameters (unified circular arc for all vehicle types):
-// Sweeps from front-right vantage (x=5.0, y=1.8, z=8.0) directly into CLOSE_FOLLOW_CAM_DEST (0, 7.5, -11.0)
+// Sweeps from front-right vantage (x=5.0, y=1.8, z=8.0) directly into FAR_FOLLOW_CAM_DEST (0, 16.6875, -24.86875)
 const MATERIALIZE_CAM_R0 = 9.43398; // Math.hypot(5.0, 8.0)
 const MATERIALIZE_CAM_PHI0 = Math.atan2(5.0, 8.0); // ~0.5586 rad (~32 deg)
 const MATERIALIZE_CAM_PHI1 = Math.PI; // 180 deg (straight behind)
@@ -105,11 +122,6 @@ const VEHICLE_LOOK_Y = 2.0;
 // Overhead camera altitude is ~3x the tallest building (~300 max height with towers/spires)
 const OVERHEAD_CAM_ALTITUDE = 900.0;
 
-// City View camera altitude (7,000 units high) and narrow view frustum bounds
-export const CITY_VIEW_CAM_ALTITUDE = 7000.0;
-export const CITY_VIEW_TARGET_SPAN = 300.0; // approx 30% of 1000-unit city extent
-export const CITY_VIEW_NEAR = 20.0;
-export const CITY_VIEW_FAR = 25000.0;
 export const PERSP_NEAR = 1.0;
 export const PERSP_FAR = 1500.0;
 const OVERHEAD_NEAR = 50.0;
@@ -121,13 +133,6 @@ const PERSP_FOV = 80.0;
 const CHASE_HORIZON_NDC_Y = 1.0 / 3.0;
 const CHASE_PITCH_TAN = CHASE_HORIZON_NDC_Y * Math.tan(MathUtils.degToRad(PERSP_FOV * 0.5));
 
-export const CLOSE_FOLLOW_CAM_DEST = new Vector3(0, 7.5, -11.0);
-export const CLOSE_FOLLOW_LOOK_Y = CLOSE_FOLLOW_CAM_DEST.y - Math.abs(CLOSE_FOLLOW_CAM_DEST.z) * CHASE_PITCH_TAN;
-export const CLOSE_FOLLOW_DISTANCE = Math.hypot(
-	CLOSE_FOLLOW_CAM_DEST.y - CLOSE_FOLLOW_LOOK_Y,
-	Math.abs(CLOSE_FOLLOW_CAM_DEST.z)
-);
-
 export const FRONT_VIEW_CAM_DEST = new Vector3(0, 2.75, 7.0);
 export const FRONT_VIEW_LOOK_Y = 1.35;
 export const FRONT_VIEW_DISTANCE = Math.hypot(
@@ -136,7 +141,8 @@ export const FRONT_VIEW_DISTANCE = Math.hypot(
 );
 const FRONT_DRONE_ORBIT_PERIOD_SEC = 18.0;
 
-export const FAR_FOLLOW_CAM_DEST = new Vector3(0, 34.5, -51.65);
+// Midpoint between former Close Follow (0, 7.5, -11.0) and previous Far Follow (0, 25.875, -38.7375)
+export const FAR_FOLLOW_CAM_DEST = new Vector3(0, 16.6875, -24.86875);
 export const FAR_FOLLOW_LOOK_Y = FAR_FOLLOW_CAM_DEST.y - Math.abs(FAR_FOLLOW_CAM_DEST.z) * CHASE_PITCH_TAN;
 export const FAR_FOLLOW_DISTANCE = Math.hypot(
 	FAR_FOLLOW_CAM_DEST.y - FAR_FOLLOW_LOOK_Y,
@@ -151,12 +157,6 @@ const FOLLOW_CAM_CONFIG: Partial<
 		distance: FRONT_VIEW_DISTANCE,
 		lookY: FRONT_VIEW_LOOK_Y,
 		lockChaseHorizon: false
-	},
-	[CAMERA_MODE.CLOSE_FOLLOW]: {
-		dest: CLOSE_FOLLOW_CAM_DEST,
-		distance: CLOSE_FOLLOW_DISTANCE,
-		lookY: CLOSE_FOLLOW_LOOK_Y,
-		lockChaseHorizon: true
 	},
 	[CAMERA_MODE.FAR_FOLLOW]: {
 		dest: FAR_FOLLOW_CAM_DEST,
@@ -214,7 +214,7 @@ function createModePose(): ModePose {
 const _scratchTargetPose: ModePose = createModePose();
 
 function isOverheadMode(mode: CAMERA_MODE): boolean {
-	return mode === CAMERA_MODE.OVERHEAD || mode === CAMERA_MODE.CITY_VIEW;
+	return mode === CAMERA_MODE.OVERHEAD;
 }
 
 /** Extracts YXZ Euler (pitch, yaw) with roll=0 from a unit camera forward direction. */
@@ -417,8 +417,8 @@ export function applyDroneStabilization(
 }
 
 export class CameraManager {
-	private prevCameraMode: CAMERA_MODE = CAMERA_MODE.CLOSE_FOLLOW;
-	private currCameraMode: CAMERA_MODE = CAMERA_MODE.CLOSE_FOLLOW;
+	private prevCameraMode: CAMERA_MODE = CAMERA_MODE.FAR_FOLLOW;
+	private currCameraMode: CAMERA_MODE = CAMERA_MODE.FAR_FOLLOW;
 	private closeFollowOnly = false;
 	private trackObj: Object3D | null = null;
 	private vehicleType = 'PROTOTYPE';
@@ -455,7 +455,6 @@ export class CameraManager {
 
 	private perspCamera: PerspectiveCamera;
 	private overheadCamera: PerspectiveCamera;
-	private cityViewCamera: PerspectiveCamera;
 	private aspect = 4.0 / 3.0;
 
 	/* Smooth follow tracking points */
@@ -470,6 +469,36 @@ export class CameraManager {
 	private frontDroneOmega = (Math.PI * 2.0) / FRONT_DRONE_ORBIT_PERIOD_SEC;
 	private frontDroneDir = 1.0;
 	private trackedVehicleSpeed = 0.0;
+
+	/* Live following Seeker creature perspective state */
+	private seekerAvailable = false;
+	private seekerPos = new Vector3();
+	private seekerVel = new Vector3();
+	private seekerYaw = 0.0;
+	private seekerPitch = 0.0;
+	private seekerBank = 0.0;
+	private seekerSmoothBank = 0.0;
+	private seekerGap = 8.0;
+	private seekerLateral = 0.0;
+	private seekerLookInit = false;
+
+	/* Seeker befriending trail-lengthening cinematic state (horizon-locked pull-out & smooth return) */
+	private seekerCineActive = false;
+	private seekerCineElapsedSec = 0.0;
+	private seekerCineStartPos = new Vector3();
+	private seekerCineStartLook = new Vector3();
+	private seekerCineStartYaw = 0.0;
+	private seekerCineStartPitch = 0.0;
+	private seekerCineStartDist = 25.0;
+	private seekerCineStartFov = PERSP_FOV;
+	private seekerCineStartNear = PERSP_NEAR;
+	private seekerCineStartFar = PERSP_FAR;
+	private seekerCineTargetPos = new Vector3();
+	private seekerCineTargetLook = new Vector3();
+	private seekerCineTargetYaw = 0.0;
+	private seekerCineTargetPitch = -Math.atan(CHASE_PITCH_TAN);
+	private seekerCineTargetDist = 80.0;
+	private seekerCineCenterPos = new Vector3();
 
 	/* Smooth bidirectional view-mode transition state (supports all 5 modes + mid-flight interrupts) */
 	private viewTransActive = false;
@@ -492,8 +521,6 @@ export class CameraManager {
 		this.perspCamera = new PerspectiveCamera(PERSP_FOV, aspect, PERSP_NEAR, PERSP_FAR);
 		this.overheadCamera = new PerspectiveCamera(this.getOverheadFov(), aspect, OVERHEAD_NEAR, OVERHEAD_FAR);
 		this.overheadCamera.up.set(0, 0, -1);
-		this.cityViewCamera = new PerspectiveCamera(this.getCityViewFov(), aspect, CITY_VIEW_NEAR, CITY_VIEW_FAR);
-		this.cityViewCamera.up.set(0, 0, -1);
 	}
 
 	public setVehicleType(type: string): void {
@@ -511,35 +538,26 @@ export class CameraManager {
 		return 2.0 * Math.atan(halfSpan / OVERHEAD_CAM_ALTITUDE) * (180.0 / Math.PI);
 	}
 
-	private getCityViewFov(): number {
-		// Target vertical ground span H = 300.0 units (approx 30% of neon city's 1000-unit extent)
-		// For aspect < 1.0 (portrait), scale vertical span so horizontal span W >= 300.0
-		const targetSpan = CITY_VIEW_TARGET_SPAN;
-		const effectiveSpan = this.aspect < 1.0 ? targetSpan / this.aspect : targetSpan;
-		const halfSpan = effectiveSpan * 0.5;
-		return 2.0 * Math.atan(halfSpan / CITY_VIEW_CAM_ALTITUDE) * (180.0 / Math.PI);
-	}
-
 	private getLookY(): number {
 		return VEHICLE_LOOK_Y;
 	}
 
 	public getMaterializeCamDest(fraction: number, outLocalPos: Vector3): void {
 		const u = Math.max(0.0, Math.min(1.0, fraction));
-		const r1 = Math.abs(CLOSE_FOLLOW_CAM_DEST.z);
+		const r1 = Math.abs(FAR_FOLLOW_CAM_DEST.z);
 		const r = (1.0 - u) * MATERIALIZE_CAM_R0 + u * r1;
 		const phi = (1.0 - u) * MATERIALIZE_CAM_PHI0 + u * MATERIALIZE_CAM_PHI1;
 
 		const x = r * Math.sin(phi);
 		const z = r * Math.cos(phi);
-		const y = (1.0 - u) * 1.8 + u * CLOSE_FOLLOW_CAM_DEST.y;
+		const y = (1.0 - u) * 1.8 + u * FAR_FOLLOW_CAM_DEST.y;
 
 		outLocalPos.set(x, y, z);
 	}
 
 	private getMaterializeLookY(fraction: number): number {
 		const u = Math.max(0.0, Math.min(1.0, fraction));
-		return MathUtils.lerp(VEHICLE_LOOK_Y, CLOSE_FOLLOW_LOOK_Y, u);
+		return MathUtils.lerp(VEHICLE_LOOK_Y, FAR_FOLLOW_LOOK_Y, u);
 	}
 
 	public init(obj: Object3D, resetMode = false, vehicleType?: string): void {
@@ -548,8 +566,8 @@ export class CameraManager {
 			this.setVehicleType(vehicleType);
 		}
 		if (resetMode) {
-			this.currCameraMode = CAMERA_MODE.CLOSE_FOLLOW;
-			this.prevCameraMode = CAMERA_MODE.CLOSE_FOLLOW;
+			this.currCameraMode = CAMERA_MODE.FAR_FOLLOW;
+			this.prevCameraMode = CAMERA_MODE.FAR_FOLLOW;
 		}
 		this.isMaterializing = true;
 		this.wasMaterializing = true;
@@ -600,13 +618,12 @@ export class CameraManager {
 
 	public setFollowModesOnly(enabled: boolean): void {
 		this.closeFollowOnly = Boolean(enabled);
-		if (
-			this.closeFollowOnly &&
-			this.currCameraMode !== CAMERA_MODE.CLOSE_FOLLOW &&
-			this.currCameraMode !== CAMERA_MODE.FAR_FOLLOW
-		) {
-			this.prevCameraMode = CAMERA_MODE.CLOSE_FOLLOW;
-			this.currCameraMode = CAMERA_MODE.CLOSE_FOLLOW;
+		const isAllowed =
+			this.currCameraMode === CAMERA_MODE.FAR_FOLLOW ||
+			(this.currCameraMode === CAMERA_MODE.SEEKER_VIEW && this.seekerAvailable);
+		if (this.closeFollowOnly && !isAllowed) {
+			this.prevCameraMode = CAMERA_MODE.FAR_FOLLOW;
+			this.currCameraMode = CAMERA_MODE.FAR_FOLLOW;
 			this.cancelViewTransition(true);
 			this.setAspect(this.aspect, true);
 		}
@@ -624,13 +641,213 @@ export class CameraManager {
 		return this.closeFollowOnly;
 	}
 
+	/**
+	 * Updates the live world pose of the Seeker currently following the tracked player (or `null`
+	 * when no Seeker is following). Automatically transitions smoothly back to Far Follow if
+	 * Seeker View was active and the Seeker detaches or Worm Hunt ends.
+	 */
+	public setSeekerPose(pose: SeekerCameraPose | null): void {
+		if (pose) {
+			this.seekerAvailable = true;
+			this.seekerPos.copy(pose.position);
+			this.seekerVel.copy(pose.velocity);
+			this.seekerYaw = pose.yaw;
+			this.seekerPitch = pose.pitch;
+			this.seekerBank = pose.bank;
+			this.seekerGap = pose.gap;
+			this.seekerLateral = pose.lateral;
+			return;
+		}
+		this.seekerAvailable = false;
+		this.seekerLookInit = false;
+		if (this.currCameraMode === CAMERA_MODE.SEEKER_VIEW) {
+			const prevMode = this.currCameraMode;
+			this.prevCameraMode = prevMode;
+			this.currCameraMode = CAMERA_MODE.FAR_FOLLOW;
+			this.setAspect(this.aspect, true);
+			this.startModeTransition(prevMode, CAMERA_MODE.FAR_FOLLOW);
+		}
+	}
+
+	public isSeekerViewAvailable(): boolean {
+		return this.seekerAvailable;
+	}
+
+	/**
+	 * Seeker View now rides just above and behind the Seeker's body so the creature stays visible
+	 * in the foreground without near-plane clipping.
+	 */
+	public isInsideSeekerPov(): boolean {
+		return false;
+	}
+
+	public isSeekerLengthenCinematicActive(): boolean {
+		return this.seekerCineActive;
+	}
+
+	/**
+	 * Pulls the camera away keeping the chase horizon line fixed so the entire growing 100u trail
+	 * stays cleanly framed, then smoothly transitions back to the previous camera mode as driving resumes.
+	 */
+	public startSeekerLengthenCinematic(trailPoints: readonly Vector3[], fallbackYawRad: number): void {
+		if (this.droneActive || this.isMaterializing || !this.trackObj || trailPoints.length === 0) {
+			return;
+		}
+		this.trackObj.updateMatrixWorld(true);
+
+		// 1. Capture live starting camera pose (without altering currCameraMode so return restores it)
+		const fromOverhead = this.currCameraMode === CAMERA_MODE.OVERHEAD && !this.viewTransActive && !this.seekerCineActive;
+		if (fromOverhead) {
+			this.seekerCineStartPos.copy(this.overheadCamera.position);
+			this.seekerCineStartLook.set(this.trackObj.position.x, 0.0, this.trackObj.position.z);
+			this.seekerCineStartYaw = 0.0;
+			this.seekerCineStartPitch = -Math.PI * 0.5;
+			this.seekerCineStartFov = this.overheadCamera.fov;
+			this.seekerCineStartNear = this.overheadCamera.near;
+			this.seekerCineStartFar = this.overheadCamera.far;
+		} else {
+			this.seekerCineStartPos.copy(this.perspCamera.position);
+			this.seekerCineStartLook.copy(this.lastRenderedLookAt);
+			this.perspCamera.updateMatrixWorld(true);
+			this.perspCamera.getWorldDirection(_scratchTransDir);
+			const yp = extractYawPitchFromForward(_scratchTransDir, 0.0);
+			this.seekerCineStartYaw = yp.yaw;
+			this.seekerCineStartPitch = yp.pitch;
+			this.seekerCineStartFov = this.perspCamera.fov;
+			this.seekerCineStartNear = this.perspCamera.near;
+			this.seekerCineStartFar = this.perspCamera.far;
+			this.viewTransActive = false;
+		}
+		this.seekerCineStartDist = Math.max(1.0, this.seekerCineStartPos.distanceTo(this.seekerCineStartLook));
+
+		// 2. Choose horizontal forward direction: preserve current camera yaw when perspective so horizon stays locked
+		let fx = Math.sin(fallbackYawRad);
+		let fz = Math.cos(fallbackYawRad);
+		if (!fromOverhead) {
+			const hdx = this.seekerCineStartLook.x - this.seekerCineStartPos.x;
+			const hdz = this.seekerCineStartLook.z - this.seekerCineStartPos.z;
+			const hLen = Math.hypot(hdx, hdz);
+			if (hLen > 0.25) {
+				fx = hdx / hLen;
+				fz = hdz / hLen;
+			}
+		}
+		const rx = -fz;
+		const rz = fx;
+
+		// 3. Solve closed-form horizon-locked framing distance so every point of the full growing trail fits on screen
+		const theta = Math.atan(CHASE_PITCH_TAN);
+		const cosT = Math.cos(theta);
+		const sinT = Math.sin(theta);
+		const tanHalfY = Math.tan(MathUtils.degToRad(PERSP_FOV * 0.5));
+		const tanHalfX = tanHalfY * Math.max(0.65, this.aspect);
+
+		let minU = Infinity;
+		let maxU = -Infinity;
+		let minV = Infinity;
+		let maxV = -Infinity;
+		for (let i = 0; i < trailPoints.length; i++) {
+			const p = trailPoints[i];
+			const u = p.x * rx + p.z * rz;
+			const v = p.x * fx + p.z * fz;
+			if (u < minU) minU = u;
+			if (u > maxU) maxU = u;
+			if (v < minV) minV = v;
+			if (v > maxV) maxV = v;
+		}
+		const uMid = 0.5 * (minU + maxU);
+		const vMid = 0.5 * (minV + maxV);
+		const yMid = 1.5;
+
+		let reqD = 44.0;
+		for (let i = 0; i < trailPoints.length; i++) {
+			const p = trailPoints[i];
+			const u = p.x * rx + p.z * rz;
+			const v = p.x * fx + p.z * fz;
+			const du = Math.abs(u - uMid) + 6.5;
+			const dv = v - vMid;
+			for (let hPass = 0; hPass < 2; hPass++) {
+				const py = hPass === 0 ? p.y : p.y + 4.8;
+				const dy = py - yMid;
+				const a = dv * cosT - dy * sinT;
+				const b = dv * sinT + dy * cosT;
+				reqD = Math.max(reqD, 18.0 - a);
+				reqD = Math.max(reqD, du / (0.76 * tanHalfX) - a);
+				if (b < 0.0) {
+					reqD = Math.max(reqD, -b / (0.68 * tanHalfY) - a);
+				} else if (b > 0.0) {
+					reqD = Math.max(reqD, b / (0.19 * tanHalfY) - a);
+				}
+			}
+		}
+		reqD = MathUtils.clamp(reqD, 44.0, 240.0);
+
+		this.seekerCineTargetLook.set(uMid * rx + vMid * fx, yMid, uMid * rz + vMid * fz);
+		this.seekerCineTargetPos.set(
+			this.seekerCineTargetLook.x - reqD * cosT * fx,
+			yMid + reqD * sinT,
+			this.seekerCineTargetLook.z - reqD * cosT * fz
+		);
+		this.seekerCineCenterPos.copy(this.seekerCineTargetLook);
+
+		_scratchTransDir.subVectors(this.seekerCineTargetLook, this.seekerCineTargetPos).normalize();
+		const targetYp = extractYawPitchFromForward(_scratchTransDir, this.seekerCineStartYaw);
+		this.seekerCineTargetYaw = this.seekerCineStartYaw + shortestYawDelta(this.seekerCineStartYaw, targetYp.yaw);
+		this.seekerCineTargetPitch = -theta;
+		this.seekerCineTargetDist = reqD;
+		this.seekerCineElapsedSec = 0.0;
+		this.seekerCineActive = true;
+	}
+
+	public cancelSeekerLengthenCinematic(smoothReturn = false): void {
+		if (!this.seekerCineActive) return;
+		this.seekerCineActive = false;
+		if (smoothReturn && this.trackObj && !this.droneActive && !this.isMaterializing) {
+			this.startTransitionFromCurrentPose(this.currCameraMode, SEEKER_CINEMATIC_RETURN_SEC);
+		}
+	}
+
+	/** Synchronizes the Seeker cinematic camera clock directly to the viewed vehicle's server-tick-locked elapsed time. */
+	public syncSeekerLengthenCinematic(vehicleElapsedSec: number): void {
+		if (!this.seekerCineActive) return;
+		if (vehicleElapsedSec < 0) {
+			this.cancelSeekerLengthenCinematic(true);
+		} else {
+			this.seekerCineElapsedSec = vehicleElapsedSec;
+		}
+	}
+
+	public getSeekerCinematicLosCutoutTarget(outPos: Vector3): DroneLosCutoutTarget {
+		const res = this.droneLosCutoutResult;
+		res.active = false;
+		res.innerRadius = undefined;
+		res.outerRadius = undefined;
+		res.excludeSecondTier = false;
+		if (!this.seekerCineActive) return res;
+		outPos.copy(this.seekerCineCenterPos);
+		res.active = true;
+		res.innerRadius = 34.0;
+		res.outerRadius = 74.0;
+		res.excludeSecondTier = false;
+		return res;
+	}
+
+	private getMaxSelectableCameraMode(): CAMERA_MODE {
+		return this.seekerAvailable ? CAMERA_MODE.SEEKER_VIEW : CAMERA_MODE.OVERHEAD;
+	}
+
 	public toggleFollowCameraMode(): CAMERA_MODE {
 		const prevMode = this.currCameraMode;
 		const targetMode =
-			prevMode === CAMERA_MODE.CLOSE_FOLLOW ? CAMERA_MODE.FAR_FOLLOW : CAMERA_MODE.CLOSE_FOLLOW;
+			this.seekerAvailable && prevMode === CAMERA_MODE.FAR_FOLLOW
+				? CAMERA_MODE.SEEKER_VIEW
+				: CAMERA_MODE.FAR_FOLLOW;
 		this.prevCameraMode = prevMode;
 		this.currCameraMode = targetMode;
 		if (this.currCameraMode !== prevMode) {
+			if (targetMode === CAMERA_MODE.SEEKER_VIEW) {
+				this.seekerLookInit = false;
+			}
 			this.setAspect(this.aspect, true);
 			this.startModeTransition(prevMode, targetMode);
 		}
@@ -642,13 +859,17 @@ export class CameraManager {
 			return this.toggleFollowCameraMode();
 		}
 		const prevMode = this.currCameraMode;
+		const maxMode = this.getMaxSelectableCameraMode();
 		let nextMode = (prevMode + 1) as CAMERA_MODE;
-		if (nextMode > CAMERA_MODE.CITY_VIEW) {
+		if (nextMode > maxMode) {
 			nextMode = CAMERA_MODE.FRONT_VIEW;
 		}
 		this.prevCameraMode = prevMode;
 		this.currCameraMode = nextMode;
 		if (this.currCameraMode !== prevMode) {
+			if (nextMode === CAMERA_MODE.SEEKER_VIEW) {
+				this.seekerLookInit = false;
+			}
 			this.setAspect(this.aspect, true);
 			this.startModeTransition(prevMode, nextMode);
 		}
@@ -656,19 +877,26 @@ export class CameraManager {
 	}
 
 	public setCameraMode(mode: CAMERA_MODE): void {
-		const isAllowedFollow = mode === CAMERA_MODE.CLOSE_FOLLOW || mode === CAMERA_MODE.FAR_FOLLOW;
-		const targetMode = this.closeFollowOnly && !isAllowedFollow ? CAMERA_MODE.CLOSE_FOLLOW : mode;
+		const requested =
+			mode === CAMERA_MODE.SEEKER_VIEW && !this.seekerAvailable ? CAMERA_MODE.FAR_FOLLOW : mode;
+		const isAllowedFollow =
+			requested === CAMERA_MODE.FAR_FOLLOW ||
+			(requested === CAMERA_MODE.SEEKER_VIEW && this.seekerAvailable);
+		const targetMode = this.closeFollowOnly && !isAllowedFollow ? CAMERA_MODE.FAR_FOLLOW : requested;
 		const prevMode = this.currCameraMode;
 		this.prevCameraMode = prevMode;
 		this.currCameraMode = targetMode;
 		if (this.currCameraMode !== prevMode) {
+			if (targetMode === CAMERA_MODE.SEEKER_VIEW) {
+				this.seekerLookInit = false;
+			}
 			this.setAspect(this.aspect, true);
 			this.startModeTransition(prevMode, targetMode);
 		}
 	}
 
 	public getActiveCamera(): Camera {
-		if (this.droneActive) {
+		if (this.droneActive || this.seekerCineActive) {
 			return this.perspCamera;
 		}
 		if (this.isMaterializing) {
@@ -676,9 +904,6 @@ export class CameraManager {
 		}
 		if (this.viewTransActive) {
 			return this.perspCamera;
-		}
-		if (this.currCameraMode === CAMERA_MODE.CITY_VIEW) {
-			return this.cityViewCamera;
 		}
 		if (this.isOverhead()) {
 			return this.overheadCamera;
@@ -689,9 +914,9 @@ export class CameraManager {
 	public isOverhead(): boolean {
 		return (
 			!this.droneActive &&
+			!this.seekerCineActive &&
 			!this.isMaterializing &&
-			(this.currCameraMode === CAMERA_MODE.OVERHEAD ||
-				this.currCameraMode === CAMERA_MODE.CITY_VIEW)
+			this.currCameraMode === CAMERA_MODE.OVERHEAD
 		);
 	}
 
@@ -724,7 +949,6 @@ export class CameraManager {
 		if (
 			fromMode !== undefined &&
 			fromMode !== CAMERA_MODE.OVERHEAD &&
-			fromMode !== CAMERA_MODE.CITY_VIEW &&
 			fromMode !== CAMERA_MODE.FRONT_VIEW
 		) {
 			const dx = this.perspCamera.position.x - this.trackObj.position.x;
@@ -828,6 +1052,82 @@ export class CameraManager {
 		);
 	}
 
+	/**
+	 * Computes the world-space rider-perch position and gaze target for Seeker View:
+	 * sits just above and slightly behind the following Seeker's body so the Seeker's head,
+	 * back, and wings stay visible beneath the camera while tracking the rider and road ahead.
+	 */
+	private computeSeekerViewWorldPose(outCamWorld: Vector3, outLookWorld: Vector3): void {
+		if (!this.trackObj) return;
+		this.trackObj.updateMatrixWorld(true);
+
+		_scratchVehFwd.set(0, 0, 1).applyQuaternion(this.trackObj.quaternion);
+		const fwdLen = Math.hypot(_scratchVehFwd.x, _scratchVehFwd.z);
+		let fx = 0.0;
+		let fz = 1.0;
+		if (fwdLen > 1e-4) {
+			fx = _scratchVehFwd.x / fwdLen;
+			fz = _scratchVehFwd.z / fwdLen;
+		}
+
+		// Lead gaze further ahead when flying right beside the player so the road ahead stays in frame
+		const speedFactor = MathUtils.clamp(this.trackedVehicleSpeed / 25.0, 0.0, 1.0);
+		const besideFactor = 1.0 - MathUtils.smoothstep(this.seekerGap, 2.0, 16.0);
+		const leadDist = speedFactor * MathUtils.lerp(4.5, 11.5, besideFactor);
+
+		outLookWorld.set(
+			this.trackObj.position.x + fx * leadDist,
+			this.trackObj.position.y + 1.85,
+			this.trackObj.position.z + fz * leadDist
+		);
+
+		// Horizontal aim direction from Seeker toward look target (fallback to Seeker heading)
+		let aimX = outLookWorld.x - this.seekerPos.x;
+		let aimZ = outLookWorld.z - this.seekerPos.z;
+		const aimLen = Math.hypot(aimX, aimZ);
+		if (aimLen > 0.5) {
+			aimX /= aimLen;
+			aimZ /= aimLen;
+		} else {
+			aimX = Math.sin(this.seekerYaw);
+			aimZ = Math.cos(this.seekerYaw);
+		}
+
+		// Perch just above and behind the Seeker's body so it reads like riding on its back
+		const rideBack = 3.1;
+		const rideUp = 2.35;
+		const maxArenaX = GRID_HALF_EXTENT * GRID_SPACING - 4.5;
+		outCamWorld.set(
+			MathUtils.clamp(this.seekerPos.x - aimX * rideBack, -maxArenaX, maxArenaX),
+			Math.max(2.6, this.seekerPos.y + rideUp),
+			this.seekerPos.z - aimZ * rideBack
+		);
+	}
+
+	/** Applies gentle organic wing-bank roll from the Seeker's flight onto perspCamera.up. */
+	private applySeekerBankUp(camPos: Vector3, lookTarget: Vector3): void {
+		_stabFwd.subVectors(lookTarget, camPos);
+		if (_stabFwd.lengthSq() < 1e-6) {
+			this.perspCamera.up.set(0, 1, 0);
+			return;
+		}
+		_stabFwd.normalize();
+		_stabRight.crossVectors(_stabFwd, _scratchUpY);
+		if (_stabRight.lengthSq() < 1e-6) {
+			this.perspCamera.up.set(0, 1, 0);
+			return;
+		}
+		_stabRight.normalize();
+		_stabUp.crossVectors(_stabRight, _stabFwd).normalize();
+
+		const rollRad = MathUtils.clamp(this.seekerSmoothBank, -0.24, 0.24);
+		this.perspCamera.up
+			.copy(_stabUp)
+			.multiplyScalar(Math.cos(rollRad))
+			.addScaledVector(_stabRight, Math.sin(rollRad))
+			.normalize();
+	}
+
 	private computeModePose(mode: CAMERA_MODE, out: ModePose): void {
 		if (!this.trackObj) return;
 		this.trackObj.updateMatrixWorld(true);
@@ -844,20 +1144,12 @@ export class CameraManager {
 			out.far = OVERHEAD_FAR;
 			return;
 		}
-		if (mode === CAMERA_MODE.CITY_VIEW) {
-			out.pos.set(tx, CITY_VIEW_CAM_ALTITUDE, tz);
-			out.look.set(tx, 0.0, tz);
-			out.yaw = 0.0;
-			out.pitch = -Math.PI * 0.5;
-			out.fov = this.getCityViewFov();
-			out.near = CITY_VIEW_NEAR;
-			out.far = CITY_VIEW_FAR;
-			return;
-		}
-		if (mode === CAMERA_MODE.FRONT_VIEW) {
+		if (mode === CAMERA_MODE.SEEKER_VIEW && this.seekerAvailable) {
+			this.computeSeekerViewWorldPose(out.pos, out.look);
+		} else if (mode === CAMERA_MODE.FRONT_VIEW) {
 			this.computeFrontViewWorldPose(this.frontDroneTime, out.pos, out.look);
 		} else {
-			const followCfg = FOLLOW_CAM_CONFIG[mode] ?? FOLLOW_CAM_CONFIG[CAMERA_MODE.CLOSE_FOLLOW]!;
+			const followCfg = FOLLOW_CAM_CONFIG[mode] ?? FOLLOW_CAM_CONFIG[CAMERA_MODE.FAR_FOLLOW]!;
 			out.pos.copy(followCfg.dest);
 			this.trackObj.localToWorld(out.pos);
 			out.look.set(0.0, followCfg.lookY, 0.0);
@@ -874,19 +1166,99 @@ export class CameraManager {
 	}
 
 	/**
+	 * Starts a smooth transition from the current live `perspCamera` pose into `toMode`
+	 * (used to glide back to the user's previous camera mode when a Seeker cinematic ends).
+	 */
+	private startTransitionFromCurrentPose(toMode: CAMERA_MODE, durationSec: number): void {
+		if (!this.trackObj || this.isMaterializing || this.droneActive) return;
+		this.trackObj.updateMatrixWorld(true);
+		const trackPos = this.trackObj.position;
+
+		this.viewTransFromPosRel.subVectors(this.perspCamera.position, trackPos);
+		this.viewTransFromLookRel.subVectors(this.lastRenderedLookAt, trackPos);
+		this.perspCamera.updateMatrixWorld(true);
+		this.perspCamera.getWorldDirection(_scratchTransDir);
+		const yp = extractYawPitchFromForward(_scratchTransDir, 0.0);
+		this.viewTransFromYaw = yp.yaw;
+		this.viewTransFromPitch = yp.pitch;
+		this.viewTransFromFov = this.perspCamera.fov;
+		this.viewTransFromNear = this.perspCamera.near;
+		this.viewTransFromFar = this.perspCamera.far;
+		this.viewTransFromDist = Math.max(1.0, this.viewTransFromPosRel.distanceTo(this.viewTransFromLookRel));
+
+		if (toMode === CAMERA_MODE.FRONT_VIEW) {
+			this.seedFrontDroneAzimuth(CAMERA_MODE.FAR_FOLLOW);
+		}
+		this.computeModePose(toMode, _scratchTargetPose);
+		const dYaw = shortestYawDelta(this.viewTransFromYaw, _scratchTargetPose.yaw);
+		this.viewTransTargetYaw = this.viewTransFromYaw + dYaw;
+		this.viewTransCurYaw = this.viewTransFromYaw;
+		this.viewTransCurPitch = this.viewTransFromPitch;
+		this.viewTransDuration = Math.max(0.2, durationSec);
+		this.viewTransElapsed = 0.0;
+		this.viewTransActive = true;
+	}
+
+	private updateSeekerLengthenCinematic(frameTime: number): boolean {
+		if (!this.seekerCineActive || !this.trackObj) return false;
+		if (this.seekerCineElapsedSec >= SEEKER_CINEMATIC_DURATION_SEC) {
+			this.seekerCineActive = false;
+			this.startTransitionFromCurrentPose(this.currCameraMode, SEEKER_CINEMATIC_RETURN_SEC);
+			return false;
+		}
+		void frameTime;
+
+		// Pan the camera smoothly away in exact lockstep as the tail grows (0 -> SEEKER_CINEMATIC_GROW_SEC)
+		const rawT =
+			SEEKER_CINEMATIC_GROW_SEC > 1e-4
+				? Math.min(1.0, this.seekerCineElapsedSec / SEEKER_CINEMATIC_GROW_SEC)
+				: 1.0;
+		const u = smoothstep01(rawT);
+
+		const curYaw = MathUtils.lerp(this.seekerCineStartYaw, this.seekerCineTargetYaw, u);
+		const curPitch = MathUtils.lerp(this.seekerCineStartPitch, this.seekerCineTargetPitch, u);
+		const curDist =
+			this.seekerCineStartDist > this.seekerCineTargetDist * 2.0
+				? logLerp(this.seekerCineStartDist, this.seekerCineTargetDist, u)
+				: MathUtils.lerp(this.seekerCineStartDist, this.seekerCineTargetDist, u);
+
+		_scratchTransEuler.set(curPitch, curYaw, 0.0, 'YXZ');
+		this.perspCamera.quaternion.setFromEuler(_scratchTransEuler);
+		_scratchTransFwd.set(0.0, 0.0, -1.0).applyQuaternion(this.perspCamera.quaternion);
+
+		_scratchBlendLook.lerpVectors(this.seekerCineStartLook, this.seekerCineTargetLook, u);
+		_scratchBlendPos.copy(_scratchBlendLook).addScaledVector(_scratchTransFwd, -curDist);
+
+		const fromTanHalf = Math.tan(MathUtils.degToRad(this.seekerCineStartFov * 0.5));
+		const toTanHalf = Math.tan(MathUtils.degToRad(PERSP_FOV * 0.5));
+		const curFov = 2.0 * MathUtils.radToDeg(Math.atan(logLerp(fromTanHalf, toTanHalf, u)));
+		const curNear = logLerp(this.seekerCineStartNear, PERSP_NEAR, u);
+		const curFar = logLerp(this.seekerCineStartFar, PERSP_FAR, u);
+		if (
+			Math.abs(this.perspCamera.fov - curFov) > 0.005 ||
+			Math.abs(this.perspCamera.near - curNear) > 0.01 ||
+			Math.abs(this.perspCamera.far - curFar) > 0.1
+		) {
+			this.perspCamera.fov = curFov;
+			this.perspCamera.near = curNear;
+			this.perspCamera.far = curFar;
+			this.perspCamera.updateProjectionMatrix();
+		}
+
+		this.perspCamera.up.set(0, 1, 0);
+		this.perspCamera.position.copy(_scratchBlendPos);
+		this.lastRenderedLookAt.copy(_scratchBlendLook);
+		this.camPos.copy(_scratchBlendPos);
+		this.lookAtPos.copy(_scratchBlendLook);
+		this.dragPos.copy(_scratchBlendLook);
+		return true;
+	}
+
+	/**
 	 * Starts a smooth transition from `fromMode` to `toMode` for any pair of views.
-	 * Same-side rear chase transitions (`CLOSE_FOLLOW <-> FAR_FOLLOW`)
-	 * continue using the classic follow dolly/lerp when not already in a timed view transition.
 	 */
 	private startModeTransition(fromMode: CAMERA_MODE, toMode: CAMERA_MODE): void {
 		if (!this.trackObj || this.isMaterializing || this.droneActive || fromMode === toMode) {
-			return;
-		}
-
-		const isRearChase = (m: CAMERA_MODE): boolean =>
-			m === CAMERA_MODE.CLOSE_FOLLOW || m === CAMERA_MODE.FAR_FOLLOW;
-		if (!this.viewTransActive && isRearChase(toMode) && isRearChase(fromMode)) {
-			// Classic smooth dolly/lerp handles rear chase <-> rear chase
 			return;
 		}
 
@@ -911,14 +1283,6 @@ export class CameraManager {
 			this.viewTransFromFov = this.overheadCamera.fov;
 			this.viewTransFromNear = this.overheadCamera.near;
 			this.viewTransFromFar = this.overheadCamera.far;
-		} else if (fromMode === CAMERA_MODE.CITY_VIEW) {
-			this.viewTransFromPosRel.set(0.0, CITY_VIEW_CAM_ALTITUDE - trackPos.y, 0.0);
-			this.viewTransFromLookRel.set(0.0, -trackPos.y, 0.0);
-			this.viewTransFromYaw = 0.0;
-			this.viewTransFromPitch = -Math.PI * 0.5;
-			this.viewTransFromFov = this.cityViewCamera.fov;
-			this.viewTransFromNear = this.cityViewCamera.near;
-			this.viewTransFromFar = this.cityViewCamera.far;
 		} else {
 			this.viewTransFromPosRel.subVectors(this.perspCamera.position, trackPos);
 			this.viewTransFromLookRel.subVectors(this.lastRenderedLookAt, trackPos);
@@ -952,13 +1316,7 @@ export class CameraManager {
 			_scratchTargetPose.pos.y - trackPos.y > 100.0;
 
 		if (involvesOverhead) {
-			if (isOverheadMode(fromMode) && isOverheadMode(toMode)) {
-				this.viewTransDuration = 0.55;
-			} else if (fromMode === CAMERA_MODE.CITY_VIEW || toMode === CAMERA_MODE.CITY_VIEW) {
-				this.viewTransDuration = 0.85;
-			} else {
-				this.viewTransDuration = 0.70;
-			}
+			this.viewTransDuration = 0.70;
 		} else {
 			// Ground-level orbit (e.g. FRONT_VIEW <-> CLOSE_FOLLOW / FAR_FOLLOW)
 			this.viewTransDuration = 0.65;
@@ -1047,11 +1405,6 @@ export class CameraManager {
 				this.overheadCamera.up.set(0, 0, -1);
 				this.overheadCamera.lookAt(trackPos.x, 0, trackPos.z);
 				this.restorePerspProjection();
-			} else if (this.currCameraMode === CAMERA_MODE.CITY_VIEW) {
-				this.cityViewCamera.position.set(trackPos.x, CITY_VIEW_CAM_ALTITUDE, trackPos.z);
-				this.cityViewCamera.up.set(0, 0, -1);
-				this.cityViewCamera.lookAt(trackPos.x, 0, trackPos.z);
-				this.restorePerspProjection();
 			} else {
 				this.restorePerspProjection();
 				this.camPos.copy(_scratchTargetPose.pos);
@@ -1061,6 +1414,9 @@ export class CameraManager {
 				this.chaseHorizonBlend = 1.0;
 				if (this.currCameraMode === CAMERA_MODE.FRONT_VIEW) {
 					this.applyFrontViewGimbalUp(this.camPos, this.lookAtPos, this.frontDroneTime);
+				} else if (this.currCameraMode === CAMERA_MODE.SEEKER_VIEW && this.seekerAvailable) {
+					this.seekerLookInit = true;
+					this.applySeekerBankUp(this.camPos, this.lookAtPos);
 				} else {
 					this.perspCamera.up.set(0, 1, 0);
 				}
@@ -1086,7 +1442,17 @@ export class CameraManager {
 		this.droneStartPos.z += dz;
 		this.droneStartLook.x += dx;
 		this.droneStartLook.z += dz;
-		if (!this.droneActive) {
+		this.seekerCineStartPos.x += dx;
+		this.seekerCineStartPos.z += dz;
+		this.seekerCineStartLook.x += dx;
+		this.seekerCineStartLook.z += dz;
+		this.seekerCineTargetPos.x += dx;
+		this.seekerCineTargetPos.z += dz;
+		this.seekerCineTargetLook.x += dx;
+		this.seekerCineTargetLook.z += dz;
+		this.seekerCineCenterPos.x += dx;
+		this.seekerCineCenterPos.z += dz;
+		if (!this.droneActive && !this.seekerCineActive) {
 			this.perspCamera.position.x += dx;
 			this.perspCamera.position.z += dz;
 		}
@@ -1180,6 +1546,7 @@ export class CameraManager {
 			return;
 		}
 		if (!this.droneActive || this.dronePhase !== phase) {
+			this.seekerCineActive = false;
 			const wasDrone = this.droneActive;
 			this.droneActive = true;
 			this.droneStartedFromDrone = wasDrone;
@@ -1209,14 +1576,6 @@ export class CameraManager {
 				this.droneStartUp.set(0, 0, -1);
 				this.droneStartFov = this.overheadCamera.fov;
 				this.droneStartFar = this.overheadCamera.far;
-			} else if (this.currCameraMode === CAMERA_MODE.CITY_VIEW && !this.isMaterializing) {
-				this.droneStartPos.copy(this.cityViewCamera.position);
-				const tx = this.trackObj ? this.trackObj.position.x : 0;
-				const tz = this.trackObj ? this.trackObj.position.z : 0;
-				this.droneStartLook.set(tx, 0, tz);
-				this.droneStartUp.set(0, 0, -1);
-				this.droneStartFov = this.cityViewCamera.fov;
-				this.droneStartFar = this.cityViewCamera.far;
 			} else {
 				this.droneStartPos.copy(this.perspCamera.position);
 				this.droneStartLook.copy(this.lastRenderedLookAt);
@@ -1333,15 +1692,14 @@ export class CameraManager {
 			posOut.set(this.trackObj.position.x, OVERHEAD_CAM_ALTITUDE, this.trackObj.position.z);
 			lookOut.set(this.trackObj.position.x, 0, this.trackObj.position.z);
 			return { fov: this.overheadCamera.fov, far: this.overheadCamera.far, overheadUp: true };
-		} else if (this.currCameraMode === CAMERA_MODE.CITY_VIEW) {
-			posOut.set(this.trackObj.position.x, CITY_VIEW_CAM_ALTITUDE, this.trackObj.position.z);
-			lookOut.set(this.trackObj.position.x, 0, this.trackObj.position.z);
-			return { fov: this.cityViewCamera.fov, far: this.cityViewCamera.far, overheadUp: true };
+		} else if (this.currCameraMode === CAMERA_MODE.SEEKER_VIEW && this.seekerAvailable) {
+			this.computeSeekerViewWorldPose(posOut, lookOut);
+			return { fov: PERSP_FOV, far: PERSP_FAR, overheadUp: false };
 		} else if (this.currCameraMode === CAMERA_MODE.FRONT_VIEW) {
 			this.computeFrontViewWorldPose(this.frontDroneTime, posOut, lookOut);
 			return { fov: PERSP_FOV, far: PERSP_FAR, overheadUp: false };
 		} else {
-			const followCfg = FOLLOW_CAM_CONFIG[this.currCameraMode] ?? FOLLOW_CAM_CONFIG[CAMERA_MODE.CLOSE_FOLLOW]!;
+			const followCfg = FOLLOW_CAM_CONFIG[this.currCameraMode] ?? FOLLOW_CAM_CONFIG[CAMERA_MODE.FAR_FOLLOW]!;
 			posOut.copy(followCfg.dest);
 			this.trackObj.localToWorld(posOut);
 			lookOut.set(0, followCfg.lookY, 0);
@@ -1410,10 +1768,6 @@ export class CameraManager {
 		this.overheadCamera.aspect = aspect;
 		this.overheadCamera.fov = this.getOverheadFov();
 		this.overheadCamera.updateProjectionMatrix();
-
-		this.cityViewCamera.aspect = aspect;
-		this.cityViewCamera.fov = this.getCityViewFov();
-		this.cityViewCamera.updateProjectionMatrix();
 	}
 
 	public animate(
@@ -1432,32 +1786,36 @@ export class CameraManager {
 		if (!this.trackObj) return;
 
 		if (this.closeFollowOnly) {
-			if (
-				this.currCameraMode !== CAMERA_MODE.CLOSE_FOLLOW &&
-				this.currCameraMode !== CAMERA_MODE.FAR_FOLLOW
-			) {
-				this.currCameraMode = CAMERA_MODE.CLOSE_FOLLOW;
-				this.prevCameraMode = CAMERA_MODE.CLOSE_FOLLOW;
+			const isAllowed =
+				this.currCameraMode === CAMERA_MODE.FAR_FOLLOW ||
+				(this.currCameraMode === CAMERA_MODE.SEEKER_VIEW && this.seekerAvailable);
+			if (!isAllowed) {
+				this.currCameraMode = CAMERA_MODE.FAR_FOLLOW;
+				this.prevCameraMode = CAMERA_MODE.FAR_FOLLOW;
 				this.cancelViewTransition(true);
 			}
 			if (nextCamera || prevCamera) {
 				this.toggleFollowCameraMode();
 			}
 		} else if (nextCamera || prevCamera) {
+			const maxMode = this.getMaxSelectableCameraMode();
 			this.prevCameraMode = this.currCameraMode;
 			if (nextCamera) {
 				this.currCameraMode = (this.currCameraMode + 1) as CAMERA_MODE;
-				if (this.currCameraMode > CAMERA_MODE.CITY_VIEW) {
+				if (this.currCameraMode > maxMode) {
 					this.currCameraMode = CAMERA_MODE.FRONT_VIEW;
 				}
 			}
 			if (prevCamera) {
 				this.currCameraMode = (this.currCameraMode - 1) as CAMERA_MODE;
 				if (this.currCameraMode < CAMERA_MODE.FRONT_VIEW) {
-					this.currCameraMode = CAMERA_MODE.CITY_VIEW;
+					this.currCameraMode = maxMode;
 				}
 			}
 			if (this.currCameraMode !== this.prevCameraMode) {
+				if (this.currCameraMode === CAMERA_MODE.SEEKER_VIEW) {
+					this.seekerLookInit = false;
+				}
 				this.setAspect(this.aspect, true);
 				this.startModeTransition(this.prevCameraMode, this.currCameraMode);
 			}
@@ -1999,13 +2357,13 @@ export class CameraManager {
 		this.wasMaterializing = false;
 
 		if (justFinishedMaterializing) {
-			// Materialization sweep lands directly on CLOSE_FOLLOW_CAM_DEST & CLOSE_FOLLOW_LOOK_Y
+			// Materialization sweep lands directly on FAR_FOLLOW_CAM_DEST & FAR_FOLLOW_LOOK_Y
 			this.getMaterializeCamDest(1.0, _scratchLocal);
 			_scratchWorldCamDest.copy(_scratchLocal);
 			this.trackObj.localToWorld(_scratchWorldCamDest);
 			this.camPos.copy(_scratchWorldCamDest);
 
-			_scratchWorldDragTarget.set(0, CLOSE_FOLLOW_LOOK_Y, 0.0);
+			_scratchWorldDragTarget.set(0, FAR_FOLLOW_LOOK_Y, 0.0);
 			this.trackObj.localToWorld(_scratchWorldDragTarget);
 			this.lookAtPos.copy(_scratchWorldDragTarget);
 			this.dragPos.copy(_scratchWorldDragTarget);
@@ -2015,13 +2373,10 @@ export class CameraManager {
 			this.perspCamera.position.copy(this.camPos);
 			this.perspCamera.lookAt(this.lookAtPos);
 
-			// If active mode is non-rear-chase (e.g. FRONT_VIEW/OVERHEAD/CITY_VIEW),
-			// transition smoothly from the materialize end location (CLOSE_FOLLOW) to currCameraMode.
-			if (
-				this.currCameraMode !== CAMERA_MODE.CLOSE_FOLLOW &&
-				this.currCameraMode !== CAMERA_MODE.FAR_FOLLOW
-			) {
-				this.startModeTransition(CAMERA_MODE.CLOSE_FOLLOW, this.currCameraMode);
+			// If active mode is non-rear-chase (e.g. FRONT_VIEW/OVERHEAD/SEEKER_VIEW),
+			// transition smoothly from the materialize end location (FAR_FOLLOW) to currCameraMode.
+			if (this.currCameraMode !== CAMERA_MODE.FAR_FOLLOW) {
+				this.startModeTransition(CAMERA_MODE.FAR_FOLLOW, this.currCameraMode);
 			}
 		}
 
@@ -2086,6 +2441,13 @@ export class CameraManager {
 			}
 		}
 
+		if (this.seekerCineActive) {
+			if (this.updateSeekerLengthenCinematic(frameTime)) {
+				this.prevCameraMode = this.currCameraMode;
+				return;
+			}
+		}
+
 		if (this.viewTransActive) {
 			this.updateViewTransition(frameTime);
 			this.prevCameraMode = this.currCameraMode;
@@ -2117,7 +2479,6 @@ export class CameraManager {
 			if (
 				snapOnMaterializeEnd ||
 				((this.prevCameraMode === CAMERA_MODE.OVERHEAD ||
-					this.prevCameraMode === CAMERA_MODE.CITY_VIEW ||
 					switchedSide) &&
 					!justFinishedMaterializing)
 			) {
@@ -2188,6 +2549,40 @@ export class CameraManager {
 			}
 			this.perspCamera.position.copy(this.camPos);
 			this.perspCamera.lookAt(_scratchChaseLook);
+		} else if (this.currCameraMode === CAMERA_MODE.SEEKER_VIEW && this.seekerAvailable) {
+			const dtSafe = Math.max(0.0, frameTime);
+			this.computeSeekerViewWorldPose(_scratchWorldCamDest, _scratchWorldDragTarget);
+
+			const halfSpanWorld = GRID_HALF_EXTENT * GRID_SPACING;
+			const fullSpanWorld = halfSpanWorld * 2;
+			if (this.seekerLookInit) {
+				const targetWrapDZ = _scratchWorldDragTarget.z - this.lookAtPos.z;
+				if (Math.abs(targetWrapDZ) > halfSpanWorld) {
+					const shiftZ = Math.round(targetWrapDZ / fullSpanWorld) * fullSpanWorld;
+					if (shiftZ !== 0) {
+						this.applyToroidalWrapOffset(0, shiftZ);
+					}
+				}
+			}
+
+			this.camPos.copy(_scratchWorldCamDest);
+			if (!this.seekerLookInit || this.prevCameraMode !== CAMERA_MODE.SEEKER_VIEW) {
+				this.lookAtPos.copy(_scratchWorldDragTarget);
+				this.dragPos.copy(_scratchWorldDragTarget);
+				this.seekerSmoothBank = MathUtils.clamp(this.seekerBank * 0.35, -0.24, 0.24);
+				this.seekerLookInit = true;
+			} else {
+				const lookAlpha = 1.0 - Math.exp(-10.0 * dtSafe);
+				this.lookAtPos.lerp(_scratchWorldDragTarget, lookAlpha);
+				this.dragPos.copy(this.lookAtPos);
+				const targetBank = MathUtils.clamp(this.seekerBank * 0.35, -0.24, 0.24);
+				this.seekerSmoothBank = MathUtils.damp(this.seekerSmoothBank, targetBank, 7.0, dtSafe);
+			}
+
+			this.lastRenderedLookAt.copy(this.lookAtPos);
+			this.applySeekerBankUp(this.camPos, this.lookAtPos);
+			this.perspCamera.position.copy(this.camPos);
+			this.perspCamera.lookAt(this.lookAtPos);
 		} else if (this.currCameraMode === CAMERA_MODE.OVERHEAD) {
 			// Position perspective projection camera high in the sky directly above the vehicle
 			this.overheadCamera.position.set(
@@ -2203,19 +2598,6 @@ export class CameraManager {
 				0,
 				this.trackObj.position.z
 			);
-		} else if (this.currCameraMode === CAMERA_MODE.CITY_VIEW) {
-			// Position high-altitude telephoto camera directly above the vehicle
-			this.cityViewCamera.position.set(
-				this.trackObj.position.x,
-				CITY_VIEW_CAM_ALTITUDE,
-				this.trackObj.position.z
-			);
-			this.cityViewCamera.up.set(0, 0, -1);
-			this.cityViewCamera.lookAt(
-				this.trackObj.position.x,
-				0,
-				this.trackObj.position.z
-			);
 		}
 
 		this.prevCameraMode = this.currCameraMode;
@@ -2223,6 +2605,7 @@ export class CameraManager {
 
 	public snapToTarget(): void {
 		this.droneActive = false;
+		this.seekerCineActive = false;
 		this.isMaterializing = false;
 		this.wasMaterializing = false;
 		this.cancelViewTransition(true);
@@ -2237,7 +2620,18 @@ export class CameraManager {
 		this.lastRenderedLookAt.copy(this.lookAtPos);
 		this.chaseHorizonBlend = 1.0;
 
-		if (this.currCameraMode === CAMERA_MODE.FRONT_VIEW) {
+		if (this.currCameraMode === CAMERA_MODE.SEEKER_VIEW && this.seekerAvailable) {
+			this.computeSeekerViewWorldPose(_scratchWorldCamDest, _scratchWorldDragTarget);
+			this.camPos.copy(_scratchWorldCamDest);
+			this.dragPos.copy(_scratchWorldDragTarget);
+			this.lookAtPos.copy(_scratchWorldDragTarget);
+			this.lastRenderedLookAt.copy(_scratchWorldDragTarget);
+			this.seekerSmoothBank = MathUtils.clamp(this.seekerBank * 0.35, -0.24, 0.24);
+			this.seekerLookInit = true;
+			this.applySeekerBankUp(this.camPos, this.lookAtPos);
+			this.perspCamera.position.copy(this.camPos);
+			this.perspCamera.lookAt(this.lookAtPos);
+		} else if (this.currCameraMode === CAMERA_MODE.FRONT_VIEW) {
 			this.computeFrontViewWorldPose(this.frontDroneTime, _scratchWorldCamDest, _scratchWorldDragTarget);
 			this.camPos.copy(_scratchWorldCamDest);
 			this.dragPos.copy(_scratchWorldDragTarget);
@@ -2262,18 +2656,6 @@ export class CameraManager {
 			);
 			this.overheadCamera.up.set(0, 0, -1);
 			this.overheadCamera.lookAt(
-				this.trackObj.position.x,
-				0,
-				this.trackObj.position.z
-			);
-		} else if (this.currCameraMode === CAMERA_MODE.CITY_VIEW) {
-			this.cityViewCamera.position.set(
-				this.trackObj.position.x,
-				CITY_VIEW_CAM_ALTITUDE,
-				this.trackObj.position.z
-			);
-			this.cityViewCamera.up.set(0, 0, -1);
-			this.cityViewCamera.lookAt(
 				this.trackObj.position.x,
 				0,
 				this.trackObj.position.z

@@ -2084,6 +2084,32 @@ export class SoundFXManager {
 		);
 	}
 
+	/** Clear non-spatial alert chime when a Light Moth latches onto the viewed vehicle's tail. */
+	public playMothAttachAlert(): void {
+		if (!this.isRunning() || !this.ctx || !this.gameplayBus) return;
+		const t = this.now;
+		const bus = this.gameplayBus;
+		// Crisp two-step golden siphon alert + light wing flutter
+		this.tone(bus, 'triangle', 980, 680, t, 0.11, 0.24, 0.008);
+		this.tone(bus, 'sine', 1470, 1020, t, 0.11, 0.10, 0.008);
+		this.tone(bus, 'triangle', 1175, 840, t + 0.13, 0.15, 0.26, 0.008);
+		this.tone(bus, 'sine', 1760, 1260, t + 0.13, 0.15, 0.11, 0.008);
+		this.noise(bus, 'bandpass', 1800, 950, 2.2, t + 0.02, 0.14, 0.12, 0.015);
+	}
+
+	/** Subtle rhythmic siphon pulse while a Light Moth is actively draining the viewed vehicle's trail. */
+	public playMothDrainTick(remainingFrac: number): void {
+		if (!this.isRunning() || !this.ctx || !this.gameplayBus) return;
+		const t = this.now;
+		const bus = this.gameplayBus;
+		const urgency = 1 - Math.max(0, Math.min(1, remainingFrac));
+		const startHz = 620 + urgency * 260;
+		const endHz = 410 + urgency * 150;
+		const gain = 0.11 + urgency * 0.06;
+		this.tone(bus, 'triangle', startHz, endHz, t, 0.095, gain, 0.006);
+		this.tone(bus, 'sine', startHz * 1.5, endHz * 1.5, t, 0.075, gain * 0.35, 0.006);
+	}
+
 	/** The voice of a creature of Worm Hunt rounds 2-4 for something that just happened to it. */
 	public playCreature(kind: CreatureKind, reason: CreatureEventReason, pos: Vec3Like): void {
 		if (!this.isRunning() || !this.ctx || !this.gameplayBus) return;

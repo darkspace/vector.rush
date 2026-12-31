@@ -13,6 +13,7 @@ import {
 	type CanvasTexture,
 	Color,
 	DoubleSide,
+	DynamicDrawUsage,
 	Group,
 	type Material,
 	MathUtils,
@@ -31,12 +32,17 @@ import {
 } from 'three';
 import { CREATURE_ARRIVE_SEC, type CreatureEvent, type CreatureState } from '../../shared/creatureDefs.js';
 import { cloneGltfScene } from '../assetLoader.js';
+import { type EnergyCirclePool } from '../energyCircles.js';
 import { createWingTexture, type PathPoint, type SeekerRiderView } from '../seekerFlock.js';
 
 /** The parts of a `Vehicle` the creatures react to. */
 export interface CreatureRiderView extends SeekerRiderView {
 	/** Where the rendered light trail ends. */
 	sampleTrailTail(out: PathPoint): void;
+	/** Current synced light-trail length limit in world units. */
+	getTrailLengthLimit(): number;
+	/** Active vehicle model key (e.g. PROTOTYPE, INTERCEPTOR, HYPERDRONE, HOLOCYCLE, SPECTRUM, ROVER). */
+	getVehicleType(): string;
 }
 
 /** What the visuals may look at while they update. */
@@ -48,6 +54,7 @@ export interface CreatureContext {
 	viewerId: number;
 	getRider(playerId: number): CreatureRiderView | null;
 	sparks: SparkPool;
+	energyCircles: EnergyCirclePool;
 }
 
 /** Something the objective pointer and radar can aim at. Keeps moving with its creature. */
@@ -438,6 +445,116 @@ export class LandingMarker {
 	}
 
 	public hide(): void {
+		this.mesh.visible = false;
+	}
+}
+
+export const LOOP_HINT_DISTANCE = 75;
+export const LOOP_RECT_BORDER = 0.45;
+
+/** XZ distance from `(x, z)` to the rectangle `[minX, maxX] x [minZ, maxZ]` (0 inside). */
+export function distanceToRectXZ(x: number, z: number, minX: number, maxX: number, minZ: number, maxZ: number): number {
+	const dx = x < minX ? minX - x : x > maxX ? x - maxX : 0;
+	const dz = z < minZ ? minZ - z : z > maxZ ? z - maxZ : 0;
+	return Math.hypot(dx, dz);
+}
+
+/** Glowing hollow floor rectangle outlining the smallest trail loop that catches a creature. */
+export class FloorLoopRect {
+	public readonly mesh: Mesh;
+	public readonly mat: MeshBasicMaterial;
+	private readonly positions = new Float32Array(8 * 3);
+	private readonly posAttr: BufferAttribute;
+	private placed = false;
+	private minX = 0;
+	private maxX = 0;
+	private minZ = 0;
+	private maxZ = 0;
+
+	constructor(color: number, private readonly border = LOOP_RECT_BORDER) {
+		this.mat = createFloorMaterial(color);
+		const geom = new BufferGeometry();
+		this.posAttr = new BufferAttribute(this.positions, 3);
+		this.posAttr.setUsage(DynamicDrawUsage);
+		geom.setAttribute('position', this.posAttr);
+		geom.setIndex([
+			0, 1, 5, 0, 5, 4,
+			1, 2, 6, 1, 6, 5,
+			2, 3, 7, 2, 7, 6,
+			3, 0, 4, 3, 4, 7
+		]);
+		this.mesh = new Mesh(geom, this.mat);
+		this.mesh.position.y = 0.1;
+		this.mesh.renderOrder = 3;
+		this.mesh.frustumCulled = false;
+		this.mesh.visible = false;
+	}
+
+	/** Updates the outer bounds (smoothly damped once placed unless `snapBounds` is true) and opacity. */
+	public update(
+		minX: number,
+		maxX: number,
+		minZ: number,
+		maxZ: number,
+		targetOpacity: number,
+		dt: number,
+		snapBounds = false
+	): void {
+		if (!this.placed || snapBounds || dt <= 0) {
+			this.minX = minX;
+			this.maxX = maxX;
+			this.minZ = minZ;
+			this.maxZ = maxZ;
+			this.placed = true;
+		} else {
+			this.minX = MathUtils.damp(this.minX, minX, 12, dt);
+			this.maxX = MathUtils.damp(this.maxX, maxX, 12, dt);
+			this.minZ = MathUtils.damp(this.minZ, minZ, 12, dt);
+			this.maxZ = MathUtils.damp(this.maxZ, maxZ, 12, dt);
+		}
+		this.mat.opacity = MathUtils.damp(this.mat.opacity, targetOpacity, 8, dt);
+		this.mesh.visible = this.mat.opacity > 0.01;
+		if (!this.mesh.visible) return;
+
+		const t = Math.min(this.border, (this.maxX - this.minX) * 0.49, (this.maxZ - this.minZ) * 0.49);
+		const x0 = this.minX;
+		const x1 = this.maxX;
+		const z0 = this.minZ;
+		const z1 = this.maxZ;
+		const ix0 = x0 + t;
+		const ix1 = x1 - t;
+		const iz0 = z0 + t;
+		const iz1 = z1 - t;
+		const p = this.positions;
+		p[0] = x0; p[2] = z0;
+		p[3] = x1; p[5] = z0;
+		p[6] = x1; p[8] = z1;
+		p[9] = x0; p[11] = z1;
+		p[12] = ix0; p[14] = iz0;
+		p[15] = ix1; p[17] = iz0;
+		p[18] = ix1; p[20] = iz1;
+		p[21] = ix0; p[23] = iz1;
+		this.posAttr.needsUpdate = true;
+	}
+
+	/** Fades out smoothly while keeping the current footprint until hidden. */
+	public fadeOut(dt: number): void {
+		if (!this.mesh.visible && this.mat.opacity <= 0.01) {
+			this.placed = false;
+			return;
+		}
+		this.mat.opacity = MathUtils.damp(this.mat.opacity, 0, 8, dt);
+		if (this.mat.opacity <= 0.01) {
+			this.mat.opacity = 0;
+			this.mesh.visible = false;
+			this.placed = false;
+		}
+	}
+
+	/** Immediately hides and clears prior bounds. */
+	public reset(): void {
+		this.placed = false;
+		this.mat.opacity = 0;
 		this.mesh.visible = false;
 	}
 }

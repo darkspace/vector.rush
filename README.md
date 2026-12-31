@@ -19,7 +19,7 @@ No install and no account. You play against up to three CPUs.
 1. **Collect the magnetrons.** There are 100 on the city's speedpads. Jump into them to score; the faster you are going, the more each is worth, and quick pickups in a row build a streak of up to 5×.
 2. **Shut down the reactor.** Once the last magnetron is gone, everyone has to grab the key in their own color. Then the city powers down and the buildings drop away.
 3. **Survive four rounds.** Each one has two parts:
-   - **Creature hunt:** beat the creatures of the round to turn them into white spires, then collect the spires. Jump close to a Seeker, a playful half-animal, half-machine flyer, and it follows you: your trail can then grow twice as long, until you crash. [Every round brings different creatures](#creatures).
+   - **Creature hunt:** beat the creatures of the round to turn them into white spires, then collect the spires. Jump close to a Seeker, a playful half-animal, half-machine flyer, and it follows you: your trail grows 5× as long (from 20 to 100 units), until you crash. [Every round brings different creatures](#creatures).
    - **Perimeter race:** claim your three spires before the others to bring part of the city back.
 4. **Restore the reactor.** Collect your spires and your key to bring back the rest of the city, and see the final scores.
 
@@ -34,12 +34,12 @@ Hit a building, a wall or a light trail and you crash. Hold <kbd>↓</kbd> to re
 | Round | Creature | How to beat it |
 | :---: | --- | --- |
 | 1 | Worms | Close a loop of trail around one. |
-| 2 | Centipede | Jump over it to cut it in two. Loop a half to freeze it, then loop it again before it thaws. |
+| 2 | Centipede | Drive into its side to cut it in two. Loop a half to freeze it, then loop it again before it thaws. |
 | 2 | Light Moths | They eat the end of your trail. Lead them past the power collector. |
-| 3 | Hunters | They scare off your Seeker, then clamp on and slow you down. Jump over any light trail to shake one off. |
+| 3 | Hunters | They scare off your Seeker, then clamp on and slow you down. Drive under any trail arc (full or partial) to shake one off. |
 | 3 | Jellyfish | Jump through one while it dips low. |
 | 4 | Strider | A giant walker. Loop all four feet to lock its legs. |
-| 4 | Shield Crabs | The shield always faces you. Get around behind it and drive into its back. |
+| 4 | Shield Crabs | The shield always faces you. Get around behind it and drive into its back (a befriended Seeker will hover in front of it to hold its gaze). |
 
 The CPUs hunt too, but whatever you get close to is yours: they back off until you have beaten it or moved on.
 
@@ -64,7 +64,7 @@ In the overhead cameras, all four arrow keys steer. Phones and tablets get on-sc
 
 | Vehicle | Speed |
 | --- | --- |
-| Spectrum | Slower |
+| Rover, Spectrum | Slower |
 | Prototype, Interceptor | Standard |
 | VTOL Drone, Holo Cycle | Fast |
 

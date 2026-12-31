@@ -119,12 +119,16 @@ import {
 	CINEMATIC_RESTORE_CHARGES_DURATION,
 	CINEMATIC_RESTORE_REACTOR_DURATION,
 	CINEMATIC_SHUTDOWN_DURATION,
+	FLOOR_TRAIL_LENGTH,
 	GRID_HALF_EXTENT,
 	GRID_SPACING,
 	JUMP_LANDING_INTERVAL,
 	MAGNETIC_CHARGE_SPAWN_DELAYS,
 	MAX_TRAIL_LENGTH,
 	REACTOR_PHASE,
+	SEEKER_CINEMATIC_DURATION_SEC,
+	SEEKER_CINEMATIC_GROW_SEC,
+	SEEKER_CINEMATIC_PULL_OUT_SEC,
 	SESSION_SUMMARY_DURATION,
 	SPIRE_FINAL_HOLD_DURATION,
 	SWITCH_PLACEMENTS,
@@ -232,8 +236,14 @@ export class ServerPlayer {
 	public gridState: GridVehicleState;
 	public lastSeq = 0;
 	public trailSegments: TrailSegmentSnapshot[] = [];
-	/** Odometer distance at the trailing tail of the currently active light trail (capped to MAX_TRAIL_LENGTH = 60 units). */
+	/** Odometer distance at the trailing tail of the currently active light trail. */
 	public trailTailDist = 0.0;
+	/** Earliest odometer distance of continuous trail history since spawn / wipe (used when regrowing trail on Seeker befriend). */
+	public trailHistoryStartDist = 0.0;
+	/** Seconds elapsed in the Seeker trail-lengthening cinematic (-1 when inactive). */
+	public seekerCinematicElapsedSec = -1;
+	public seekerCinematicStartLimit = FLOOR_TRAIL_LENGTH;
+	public seekerCinematicSavedSpeed = 0.0;
 	public jumps: number[] = [];
 	public readonly history: PlayerHistoryBuffer = new PlayerHistoryBuffer();
 	public rewindActive = false;
@@ -287,6 +297,12 @@ export class ServerPlayer {
 		this.gridState.playStyle = playStyle;
 	}
 
+	public resetSeekerCinematic(): void {
+		this.seekerCinematicElapsedSec = -1;
+		this.seekerCinematicStartLimit = FLOOR_TRAIL_LENGTH;
+		this.seekerCinematicSavedSpeed = 0.0;
+	}
+
 	public resetRewindState(requireRelease = false): void {
 		this.rewindActive = false;
 		this.rewindTargetDist = 0.0;
@@ -321,6 +337,7 @@ export class ServerPlayer {
 		this.materializeFraction = 0.0;
 		this.derezTime = 0.0;
 		this.resetRewindState(false);
+		this.resetSeekerCinematic();
 		this.lastPickupTime = 0;
 		this.pickupStreak = 0;
 		// Note: score and runId are preserved across respawns so points no longer reset on respawn
@@ -330,8 +347,9 @@ export class ServerPlayer {
 		this.gridState.reset(arena, worldX, worldZ, dir);
 		this.trailSegments = [];
 		this.trailTailDist = 0.0;
+		this.trailHistoryStartDist = 0.0;
 		this.jumps = [];
-		if (this.vehicle === 'NONE' || this.isBot) {
+		if (this.isBot) {
 			this.beginDriving(arena);
 		}
 	}
@@ -349,6 +367,7 @@ export class ServerPlayer {
 		this.materializeFraction = Math.max(0.0, Math.min(1.0, initialMatFrac));
 		this.derezTime = 0.0;
 		this.resetRewindState(false);
+		this.resetSeekerCinematic();
 		this.lastPickupTime = 0;
 		this.pickupStreak = 0;
 		this.history.clear();
@@ -357,6 +376,7 @@ export class ServerPlayer {
 		this.gridState.reset(arena, worldX, worldZ, dir);
 		this.trailSegments = [];
 		this.trailTailDist = 0.0;
+		this.trailHistoryStartDist = 0.0;
 		this.jumps = [];
 		if (immediateDrive) {
 			this.beginDriving(arena);
@@ -374,6 +394,7 @@ export class ServerPlayer {
 		this.materializeFraction = 1.0;
 		this.derezTime = 0.0;
 		this.resetRewindState(false);
+		this.resetSeekerCinematic();
 		this.lastPickupTime = 0;
 		this.pickupStreak = 0;
 		this.history.clear();
@@ -382,12 +403,14 @@ export class ServerPlayer {
 		this.gridState.reset(arena, worldX, worldZ, dir);
 		this.trailSegments = [];
 		this.trailTailDist = 0.0;
+		this.trailHistoryStartDist = 0.0;
 		this.jumps = [];
 	}
 
 	public beginDriving(arena: GridArena): void {
 		this.state = VEHICLE_STATE.DRIVING;
 		this.materializeFraction = 1.0;
+		this.resetSeekerCinematic();
 		const wx = this.gridState.getWorldX(arena);
 		const wz = this.gridState.getWorldZ(arena);
 		this.trailSegments = [
@@ -402,6 +425,7 @@ export class ServerPlayer {
 			}
 		];
 		this.trailTailDist = this.gridState.odometer;
+		this.trailHistoryStartDist = this.gridState.odometer;
 		this.jumps = [];
 	}
 
@@ -541,7 +565,7 @@ export class ServerPlayer {
 			worldY: Number(this.gridState.getWorldY().toFixed(3)),
 			worldZ: Number(this.gridState.getWorldZ(arena).toFixed(3)),
 			cardinalDir: this.gridState.cardinalDir,
-			speed: Number(this.gridState.speed.toFixed(3)),
+			speed: Number((this.seekerCinematicElapsedSec >= 0 ? 0.0 : this.gridState.speed).toFixed(3)),
 			dist: this.gridState.odometer,
 			airborne: this.gridState.airborne,
 			jumpStep: this.gridState.jumpStep,
@@ -551,7 +575,7 @@ export class ServerPlayer {
 			pendingJump: this.gridState.pendingJump,
 			collisionReason: this.gridState.collisionReason,
 			speedpadBoosted: this.gridState.speedpadBoosted,
-			trailTarget: this.gridState.getTrailTarget(),
+			trailTarget: Number(this.gridState.trailLengthLimit.toFixed(2)),
 			trailLengthLimit: Number(this.gridState.trailLengthLimit.toFixed(2)),
 			trailSegments: this.getTrimmedTrailSegments(),
 			score: this.score
@@ -579,7 +603,7 @@ export const BUILDING_COLLAPSE_SCHEDULE: BuildingCollapseEntry[] = generateBuild
 export const BUILDING_COLLAPSE_BY_END: BuildingCollapseEntry[] = [...BUILDING_COLLAPSE_SCHEDULE].sort(
 	(a, b) => a.endTime - b.endTime || a.buildingIndex - b.buildingIndex
 );
-export const BOT_VEHICLES: string[] = ['PROTOTYPE', 'SPECTRUM', 'INTERCEPTOR', 'HYPERDRONE', 'HOLOCYCLE', 'NONE'];
+export const BOT_VEHICLES: string[] = ['PROTOTYPE', 'SPECTRUM', 'INTERCEPTOR', 'HYPERDRONE', 'HOLOCYCLE', 'ROVER'];
 
 export class GameSession {
 	public readonly matchId: string;
@@ -618,7 +642,8 @@ export class GameSession {
 		hasSpire: (gx, gz) =>
 			this.worms.some((w) => (w.state === 'transforming' || w.state === 'spire') && w.gx === gx && w.gz === gz),
 		isVehicleNear: (gx, gz, manhattan) => this.isCellNearActiveDrivingVehicle(gx, gz, manhattan),
-		scareSeeker: (playerId) => this.seekerField.scare(playerId)
+		scareSeeker: (playerId) => this.seekerField.scare(playerId),
+		getCrabDistraction: (creatureId) => this.seekerField.getCrabDistraction(creatureId)
 	});
 	private readonly creatureTallCells: number[] = [];
 	private readonly creatureRiders: CreatureRider[] = [];
@@ -2486,6 +2511,7 @@ export class GameSession {
 				worldZ,
 				worldY: gs.getWorldY(),
 				airborne: gs.airborne,
+				inCinematic: p.seekerCinematicElapsedSec >= 0,
 				gx: gs.gx,
 				gz: gs.gz,
 				nextGX: next.gx,
@@ -2493,6 +2519,7 @@ export class GameSession {
 				tailX: tail ? this.arena.gridToWorldX(tail.fromGX) : worldX,
 				tailZ: tail ? this.arena.gridToWorldZ(tail.fromGZ) : worldZ,
 				trailLength: tail ? gs.odometer - tail.startDist : 0,
+				trailLengthLimit: gs.trailLengthLimit,
 				hasSeeker: this.seekerField.getFollowing(p.playerId) !== null
 			});
 		}
@@ -2512,8 +2539,20 @@ export class GameSession {
 		const update = this.creatureField.takeUpdate();
 		if (update) this.broadcast({ type: 'creature_update', ...update });
 
-		const events = this.seekerField.step(dt, riders);
+		const events = this.seekerField.step(dt, riders, this.creatureField.states);
 		if (events.length > 0) {
+			for (let i = 0; i < events.length; i++) {
+				if (events[i].reason !== 'befriend') continue;
+				const seeker = this.seekerField.seekers.find((sk) => sk.id === events[i].seekerId);
+				const owner = seeker ? this.players.get(seeker.ownerId) : undefined;
+				if (owner && owner.state === VEHICLE_STATE.DRIVING && !owner.finishedMinigame) {
+					owner.seekerCinematicElapsedSec = 0.0;
+					owner.seekerCinematicStartLimit = owner.gridState.trailLengthLimit;
+					owner.seekerCinematicSavedSpeed = Math.max(owner.gridState.speed, owner.gridState.maxSpeed * 0.6);
+					owner.gridState.seekerBoost = true;
+					owner.gridState.purgeInput();
+				}
+			}
 			this.broadcast({ type: 'seeker_update', seekers: this.seekerField.copy(), events });
 		}
 	}
@@ -2931,8 +2970,10 @@ export class GameSession {
 
 		rows.sort((a, b) => {
 			if (b.points !== a.points) return b.points - a.points;
-			if (b.coloredSpiresCaptured !== a.coloredSpiresCaptured) {
-				return b.coloredSpiresCaptured - a.coloredSpiresCaptured;
+			const aTotalSpires = a.coloredSpiresCaptured + a.centerSpiresCaptured + a.wormSpiresCaptured;
+			const bTotalSpires = b.coloredSpiresCaptured + b.centerSpiresCaptured + b.wormSpiresCaptured;
+			if (bTotalSpires !== aTotalSpires) {
+				return bTotalSpires - aTotalSpires;
 			}
 			const aBest = a.bestSpireTimeSec ?? Infinity;
 			const bBest = b.bestSpireTimeSec ?? Infinity;
@@ -3893,7 +3934,7 @@ export class GameSession {
 			player.gridState.speedup = msg.speedup;
 		}
 
-		if (player.state !== VEHICLE_STATE.DRIVING) {
+		if (player.state !== VEHICLE_STATE.DRIVING || player.seekerCinematicElapsedSec >= 0) {
 			return;
 		}
 
@@ -4407,6 +4448,9 @@ export class GameSession {
 		player.history.restoreInto(targetIndex, player, this.arena);
 		if (player.gridState.odometer < player.trailTailDist) {
 			player.trailTailDist = player.gridState.odometer;
+			if (player.gridState.activeTrail.length === 0) {
+				player.trailHistoryStartDist = player.gridState.odometer;
+			}
 		}
 	}
 
@@ -4509,6 +4553,9 @@ export class GameSession {
 		player.gridState.odometer = targetDist;
 		if (player.gridState.odometer < player.trailTailDist) {
 			player.trailTailDist = player.gridState.odometer;
+			if (player.gridState.activeTrail.length === 0) {
+				player.trailHistoryStartDist = player.gridState.odometer;
+			}
 		}
 		if (sameSeg) {
 			const span = d1 - d0;
@@ -4633,7 +4680,7 @@ export class GameSession {
 				upper === 'INTERCEPTOR' ||
 				upper === 'HYPERDRONE' ||
 				upper === 'HOLOCYCLE' ||
-				upper === 'NONE'
+				upper === 'ROVER'
 			) {
 				vehicle = upper;
 			} else {
@@ -4760,9 +4807,6 @@ export class GameSession {
 			const fixedTier = getVehicleSpeedTier(player.vehicle);
 			player.speedTier = fixedTier;
 			player.gridState.setSpeedTier(fixedTier);
-			if (player.vehicle === 'NONE' && player.state === VEHICLE_STATE.MATERIALIZING) {
-				player.beginDriving(this.arena);
-			}
 		}
 		let colorRejected = false;
 		if (typeof msg.color === 'number' && AVAILABLE_COLORS.includes(msg.color)) {
@@ -5077,15 +5121,15 @@ export class GameSession {
 				p.speedTier,
 				gs.turnQueue,
 				matFrac,
-				gs.speed,
+				p.seekerCinematicElapsedSec >= 0 ? 0.0 : gs.speed,
 				gs.getWorldX(this.arena),
 				gs.getWorldZ(this.arena),
 				p.lastSeq,
 				p.score,
 				gs.odometer,
 				p.finishedMinigame,
-				p.state === VEHICLE_STATE.DRIVING && (gs.slowdown || gs.autoBraking),
-				gs.getTrailTarget()
+				p.state === VEHICLE_STATE.DRIVING && p.seekerCinematicElapsedSec < 0 && (gs.slowdown || gs.autoBraking),
+				gs.trailLengthLimit
 			);
 		}
 
@@ -5147,6 +5191,9 @@ export class GameSession {
 			if (player.finishedMinigame) {
 				return;
 			}
+			if (!player.gridState.airborne && this.reactorPhase === REACTOR_PHASE.WORM_ROUND_ACTIVE && this.arena.getAirVehicleId(preGX, preGZ) !== 0) {
+				this.creatureField.onDroveUnderTrail(player.playerId, preGX, preGZ);
+			}
 			if (player.gridState.airborne) {
 				const obsIdx = this.arena.inBounds(preGX, preGZ) ? this.obstacleIndexByCell[preGZ * GRID_SIZE + preGX] : -1;
 				if (obsIdx >= 0 && this.isObstaclePickupIndexActive(obsIdx)) {
@@ -5179,9 +5226,6 @@ export class GameSession {
 		if (ev.jumped) {
 			player.jumpedTrailsThisLeap.clear();
 		} else if (player.gridState.airborne && !ev.landed) {
-			if (this.reactorPhase === REACTOR_PHASE.WORM_ROUND_ACTIVE) {
-				this.creatureField.onJumpedOver(player.playerId, ev.gx, ev.gz, this.arena.getGroundVehicleId(ev.gx, ev.gz) !== 0);
-			}
 			if (!isCpuJump) {
 				const groundVid = this.arena.getGroundVehicleId(ev.gx, ev.gz);
 				if (groundVid !== 0) {
@@ -5224,10 +5268,13 @@ export class GameSession {
 			player.jumpedTrailsThisLeap.clear();
 		}
 
-		// 3. Passing under airborne trail underpass (own or opponent): 5 base points (scaled by speed)
+		// 3. Passing under airborne trail underpass (own or opponent, full or partial arc): 5 base points (scaled by speed)
 		if (!player.gridState.airborne) {
-			const airVid = this.arena.getAirVehicleId(ev.gx, ev.gz);
+			const airVid = ev.underAirVehicleId || this.arena.getAirVehicleId(ev.gx, ev.gz);
 			if (airVid !== 0) {
+				if (this.reactorPhase === REACTOR_PHASE.WORM_ROUND_ACTIVE) {
+					this.creatureField.onDroveUnderTrail(player.playerId, ev.gx, ev.gz);
+				}
 				const underKey = `${airVid}_${ev.gx}_${ev.gz}`;
 				if (player.lastUnderpassKey !== underKey) {
 					player.lastUnderpassKey = underKey;
@@ -5474,7 +5521,14 @@ export class GameSession {
 		for (const p of this.players.values()) {
 			p.gridState.autoBraking = !p.isBot && (p.menuOpen || p.chatOpen);
 			const parkedInMenu = p.gridState.autoBraking && p.gridState.speed <= 0.001;
-			if (!p.isBot && !p.finishedMinigame && p.state === VEHICLE_STATE.DRIVING && !p.gridState.collided && !parkedInMenu) {
+			if (
+				!p.isBot &&
+				!p.finishedMinigame &&
+				p.state === VEHICLE_STATE.DRIVING &&
+				p.seekerCinematicElapsedSec < 0 &&
+				!p.gridState.collided &&
+				!parkedInMenu
+			) {
 				const idx = p.history.pushTick(
 					this.serverTick - 1,
 					p.state,
@@ -5514,6 +5568,43 @@ export class GameSession {
 					}
 				}
 			} else if (player.state === VEHICLE_STATE.DRIVING) {
+				if (player.seekerCinematicElapsedSec >= 0) {
+					if (
+						this.reactorPhase !== REACTOR_PHASE.WORM_ROUND_ACTIVE ||
+						this.wormOutroElapsedSec >= 0 ||
+						this.seekerField.getFollowing(player.playerId) === null
+					) {
+						const restoreSpd = player.seekerCinematicSavedSpeed;
+						player.resetSeekerCinematic();
+						if (restoreSpd > 0) player.gridState.speed = restoreSpd;
+					} else {
+						player.seekerCinematicElapsedSec += dt;
+						player.gridState.seekerBoost = true;
+						const growElapsed = player.seekerCinematicElapsedSec - SEEKER_CINEMATIC_PULL_OUT_SEC;
+						if (growElapsed > 0) {
+							const u = Math.min(1.0, growElapsed / SEEKER_CINEMATIC_GROW_SEC);
+							const e = u * u * (3.0 - 2.0 * u);
+							const desiredLimit =
+								player.seekerCinematicStartLimit + (MAX_TRAIL_LENGTH - player.seekerCinematicStartLimit) * e;
+							player.gridState.regrowTrailFromHistory(this.arena, desiredLimit);
+							player.trailTailDist = Math.max(
+								player.trailHistoryStartDist,
+								player.gridState.odometer - player.gridState.trailLengthLimit
+							);
+						}
+						if (player.seekerCinematicElapsedSec >= SEEKER_CINEMATIC_DURATION_SEC) {
+							player.gridState.regrowTrailFromHistory(this.arena, MAX_TRAIL_LENGTH);
+							player.trailTailDist = Math.max(
+								player.trailHistoryStartDist,
+								player.gridState.odometer - MAX_TRAIL_LENGTH
+							);
+							const restoreSpd = player.seekerCinematicSavedSpeed;
+							player.resetSeekerCinematic();
+							if (restoreSpd > 0) player.gridState.speed = restoreSpd;
+						}
+						continue;
+					}
+				}
 				// Check if player held slowdown to 0 speed to trigger realtime rewind (only if not auto-braking from menu)
 				if (
 					!player.isBot &&
@@ -5565,7 +5656,9 @@ export class GameSession {
 							: lastWormSpireGX >= 0
 								? (gx: number, gz: number) => gx === lastWormSpireGX && gz === lastWormSpireGZ
 								: undefined;
-					player.gridState.seekerBoost = this.seekerField.getFollowing(player.playerId) !== null;
+					const followingSeeker = this.seekerField.getFollowing(player.playerId);
+					// Seeker boost applies only while the Seeker is actively following alongside the rider (breaks away on distract/scare/crash)
+					player.gridState.seekerBoost = followingSeeker !== null && !followingSeeker.distractCreatureId;
 					Object.assign(player.gridState, this.creatureField.getBurden(player.playerId));
 					const events = player.gridState.step(this.arena, dt, claimedSegments, shouldStopAtArrival);
 					if (historyIdx !== undefined && claimedSegments && claimedSegments.length > 0) {

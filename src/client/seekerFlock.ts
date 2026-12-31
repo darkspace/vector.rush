@@ -22,9 +22,18 @@ import {
 	SRGBColorSpace,
 	Vector3
 } from 'three';
-import { JUMP_LANDING_INTERVAL, GRID_SPACING, MAX_SEEKERS, SEEKER_BEFRIEND_RADIUS } from '../shared/gridDefs.js';
+import {
+	GRID_SPACING,
+	JUMP_LANDING_INTERVAL,
+	MAX_SEEKERS,
+	SEEKER_BEFRIEND_RADIUS,
+	SEEKER_CINEMATIC_GROW_SEC,
+	SEEKER_CINEMATIC_PULL_OUT_SEC
+} from '../shared/gridDefs.js';
 import { type SeekerEvent, type SeekerState } from '../shared/protocol.js';
 import { cloneGltfScene } from './assetLoader.js';
+import { type SeekerCameraPose } from './cameras.js';
+import { type EnergyCircleEndpoints, EnergyCirclePool } from './energyCircles.js';
 import { soundFX } from './soundFX.js';
 
 /** A point on a rider's path plus the direction of travel there. */
@@ -43,6 +52,12 @@ export interface SeekerRiderView {
 	isAirBorn(): boolean;
 	getPathDist(): number;
 	samplePath(dist: number, out: PathPoint): void;
+	/** World Y height of the vehicle / trail at `dist` along its path history. */
+	getHeightAtDist(dist: number): number;
+	/** Odometer distance at the visible trailing end of the light trail. */
+	getTrailTailDist(): number;
+	/** Elapsed seconds in the Seeker trail-lengthening cinematic, or -1 when inactive. */
+	getSeekerCinematicElapsedSec(): number;
 	/** Launch distance of the jump whose arch is nearest ahead of or around `dist`, or -1. */
 	findJumpLaunch(minLandDist: number, maxLaunchDist: number): number;
 }
@@ -77,6 +92,7 @@ const WHITE = new Color(0xffffff);
 
 const CRUISE_Y = 2.9; // Clears every light trail (1.75 tall)
 const ROAM_Y = 4.6;
+const DISTRACT_Y = 3.2; // Eye-level hover in front of a Shield Crab
 const ARCH_Y = 1.35; // Low enough to pass under a jump's trail
 const OVER_ARCH_Y = 6.4; // High enough to pass over one
 const BESIDE_LATERAL = 5.4;
@@ -89,9 +105,14 @@ const RING_SHOW_DISTANCE = 80.0;
 const _pt: PathPoint = { x: 0, z: 0, dirX: 0, dirZ: 1 };
 const _ptAhead: PathPoint = { x: 0, z: 0, dirX: 0, dirZ: 1 };
 const _ptBehind: PathPoint = { x: 0, z: 0, dirX: 0, dirZ: 1 };
+const _tailPt: PathPoint = { x: 0, z: 0, dirX: 0, dirZ: 1 };
 const _target = new Vector3();
 const _delta = new Vector3();
 const _color = new Color();
+
+// Local offset from Seeker_Tail3 to the animated tail tip between the flukes
+const TAIL_TIP_LOCAL_Y = 0.90;
+const TAIL_TIP_LOCAL_Z = -1.25;
 
 function approach(current: number, goal: number, maxStep: number): number {
 	return current < goal ? Math.min(goal, current + maxStep) : Math.max(goal, current - maxStep);
@@ -106,12 +127,23 @@ class SeekerVisual {
 	public state: SeekerState | null = null;
 	public readonly object: Group;
 	public readonly pos = new Vector3();
+	public readonly energyEndpoints: EnergyCircleEndpoints = {
+		active: false,
+		from: new Vector3(),
+		to: new Vector3()
+	};
 	public readonly blip: RadarBlip;
 
+	private readonly index: number;
 	private readonly bones: SeekerBones;
 	private readonly glowMat: MeshStandardMaterial;
 	private readonly wingMat: MeshBasicMaterial;
 	private readonly color = FREE_COLOR.clone();
+	private wasInCinematic = false;
+	private cineFinishedSpin = false;
+	private cineDirX = 0;
+	private cineDirZ = 1;
+	private moteEmitCarry = 0;
 
 	// Flight plan relative to the rider's path
 	private gap = 8;
@@ -154,6 +186,7 @@ class SeekerVisual {
 	private headTilt = 0;
 
 	constructor(index: number, wingTexture: CanvasTexture) {
+		this.index = index;
 		this.time = index * 7.3;
 		this.blip = {
 			id: 70000 + index,
@@ -214,14 +247,21 @@ class SeekerVisual {
 		this.state = null;
 		this.object.visible = false;
 		this.hasTarget = false;
+		this.energyEndpoints.active = false;
+		this.wasInCinematic = false;
+		this.cineFinishedSpin = false;
+		this.moteEmitCarry = 0;
 	}
 
 	/** Takes over a server state. `rider` is the player it now follows, if any. */
 	public setState(next: SeekerState, rider: SeekerRiderView | null): void {
 		const prevOwner = this.state ? this.state.ownerId : 0;
+		const prevDistract = this.state?.distractCreatureId ?? 0;
 		this.state = next;
 		if (next.ownerId !== prevOwner && next.ownerId > 0 && rider) {
 			this.startFollowing(rider);
+		} else if ((next.distractCreatureId ?? 0) !== prevDistract && (next.distractCreatureId ?? 0) > 0) {
+			this.hop();
 		}
 	}
 
@@ -253,21 +293,156 @@ class SeekerVisual {
 		this.gloom = 1;
 	}
 
-	public update(dt: number, rider: SeekerRiderView | null): void {
+	public fillCameraPose(out: SeekerCameraPose): void {
+		out.position.copy(this.pos);
+		out.velocity.copy(this.vel);
+		out.yaw = this.yaw;
+		out.pitch = this.pitch;
+		out.bank = this.bank;
+		out.gap = this.gap;
+		out.lateral = this.lateral;
+	}
+
+	public update(dt: number, rider: SeekerRiderView | null, circles: EnergyCirclePool): void {
 		const s = this.state;
-		if (!s || dt <= 0) return;
+		if (!s || dt <= 0) {
+			this.energyEndpoints.active = false;
+			return;
+		}
 		this.time += dt;
-		if (rider) {
+		const cineSec = rider ? rider.getSeekerCinematicElapsedSec() : -1;
+		const inCinematic = rider !== null && cineSec >= 0;
+		const isGrowingTail =
+			inCinematic &&
+			cineSec >= SEEKER_CINEMATIC_PULL_OUT_SEC &&
+			cineSec < SEEKER_CINEMATIC_PULL_OUT_SEC + SEEKER_CINEMATIC_GROW_SEC;
+		const distracting =
+			!inCinematic &&
+			rider !== null &&
+			Boolean(s.distractCreatureId) &&
+			s.distractX !== undefined &&
+			s.distractZ !== undefined;
+
+		if (!inCinematic && this.wasInCinematic && rider) {
+			// Tail growth finished: stop emitting energy and resume flying playfully alongside the vehicle
+			this.gap = 3.0;
+			this.beside = true;
+			this.moodTimer = 5.5;
+		}
+		if (inCinematic && !this.wasInCinematic) {
+			this.cineFinishedSpin = false;
+			this.moteEmitCarry = 0;
+		}
+
+		if (inCinematic) {
+			this.planCinematic(dt, rider!, cineSec);
+		} else if (distracting) {
+			this.planDistracting(dt, s);
+		} else if (rider) {
 			this.planFollowing(dt, rider);
 		} else {
 			this.planRoaming(dt, s);
 		}
-		this.moveToTarget(dt, rider ? Math.abs(rider.speed) : 0);
+		this.moveToTarget(dt, inCinematic ? 220.0 : rider && !distracting ? Math.abs(rider.speed) : 0);
 		this.updateColor(dt, rider);
-		this.animateBody(dt, rider);
+		this.animateBody(dt, rider, distracting ? s : null, inCinematic);
 		this.object.visible = true;
 		this.blip.worldX = this.pos.x;
 		this.blip.worldZ = this.pos.z;
+
+		// Emit round energy circles from Seeker's tail tip into the growing trail end ONLY while growing the tail.
+		// Once grown, stop emitting and let any in-flight circles finish arriving during the brief hold beat.
+		if (rider && inCinematic) {
+			this.object.updateMatrixWorld(true);
+			this.energyEndpoints.from.set(0, TAIL_TIP_LOCAL_Y, TAIL_TIP_LOCAL_Z);
+			this.bones.tail[2].localToWorld(this.energyEndpoints.from);
+
+			const tailDist = rider.getTrailTailDist();
+			rider.samplePath(tailDist, _tailPt);
+			const targetY = rider.getHeightAtDist(tailDist) + 1.05;
+			this.energyEndpoints.to.set(_tailPt.x, targetY, _tailPt.z);
+
+			const tipDist = this.energyEndpoints.from.distanceTo(this.energyEndpoints.to);
+			this.energyEndpoints.active = tipDist <= 120.0;
+			if (this.energyEndpoints.active && isGrowingTail) {
+				if (!this.wasInCinematic) {
+					// Pre-seed staggered round circles along the gap so the stream reads immediately
+					for (let k = 1; k <= 5; k++) {
+						circles.spawn(this.index, rider.currentColor, 1, {
+							spread: 0.35,
+							lifeSec: 0.42,
+							startRadius: 0.65,
+							peakRadius: 1.85,
+							endRadius: 0.90,
+							initialU: k / 6
+						});
+					}
+				}
+				const emitRate = 18;
+				this.moteEmitCarry += dt * emitRate;
+				const emitCount = Math.floor(this.moteEmitCarry);
+				if (emitCount > 0) {
+					this.moteEmitCarry -= emitCount;
+					circles.spawn(this.index, rider.currentColor, Math.min(3, emitCount), {
+						spread: 0.35,
+						lifeSec: 0.42,
+						startRadius: 0.65,
+						peakRadius: 1.85,
+						endRadius: 0.90
+					});
+				}
+			}
+		} else {
+			this.energyEndpoints.active = false;
+			this.moteEmitCarry = 0;
+		}
+		this.wasInCinematic = inCinematic;
+	}
+
+	/** Sweeps smoothly alongside and just ahead of the growing trail end so its tail tip pours energy into it. */
+	private planCinematic(dt: number, rider: SeekerRiderView, cineSec: number): void {
+		this.hopRoom = 1;
+		const riderDist = rider.getPathDist();
+		const tailDist = rider.getTrailTailDist();
+		const along = Math.min(riderDist - 0.5, tailDist + 4.8);
+		this.gap = Math.max(0.5, riderDist - along);
+
+		rider.samplePath(along, _pt);
+		rider.samplePath(Math.min(riderDist, along + 4), _ptAhead);
+		rider.samplePath(Math.max(tailDist, along - 4), _ptBehind);
+		let dirX = _pt.dirX;
+		let dirZ = _pt.dirZ;
+		let px = _pt.x;
+		let pz = _pt.z;
+		const chordX = _ptAhead.x - _ptBehind.x;
+		const chordZ = _ptAhead.z - _ptBehind.z;
+		const chord = Math.hypot(chordX, chordZ);
+		if (chord > 0.5 && chord < 20) {
+			dirX = chordX / chord;
+			dirZ = chordZ / chord;
+			px = (_ptAhead.x + _ptBehind.x + 2 * _pt.x) * 0.25;
+			pz = (_ptAhead.z + _ptBehind.z + 2 * _pt.z) * 0.25;
+		}
+		this.cineDirX = dirX;
+		this.cineDirZ = dirZ;
+		const lateral = this.side * (3.3 + 0.5 * Math.sin(this.time * 3.4));
+		const y = rider.getHeightAtDist(along) + 2.85 + Math.sin(this.time * 4.2) * 0.35;
+		_target.set(px - dirZ * lateral, y, pz + dirX * lateral);
+
+		const growing = cineSec >= SEEKER_CINEMATIC_PULL_OUT_SEC && cineSec < SEEKER_CINEMATIC_PULL_OUT_SEC + SEEKER_CINEMATIC_GROW_SEC;
+		if (!growing && cineSec >= SEEKER_CINEMATIC_PULL_OUT_SEC + SEEKER_CINEMATIC_GROW_SEC && !this.cineFinishedSpin) {
+			this.cineFinishedSpin = true;
+			this.spin(1);
+			this.hop();
+		}
+		this.flapPower = MathUtils.damp(this.flapPower, growing ? 0.92 : 0.72, 7, dt);
+	}
+
+	/** Hovers in one fixed spot in front of a Shield Crab to hold its gaze. */
+	private planDistracting(dt: number, s: SeekerState): void {
+		this.hopRoom = 1;
+		_target.set(s.distractX!, DISTRACT_Y + Math.sin(this.time * 3.0) * 0.45, s.distractZ!);
+		this.flapPower = MathUtils.damp(this.flapPower, 0.78, 5, dt);
 	}
 
 	private planRoaming(dt: number, s: SeekerState): void {
@@ -464,15 +639,29 @@ class SeekerVisual {
 		this.wingMat.color.copy(_color).multiplyScalar(1.15 * (1 - 0.4 * this.gloom));
 	}
 
-	private animateBody(dt: number, rider: SeekerRiderView | null): void {
+	private animateBody(
+		dt: number,
+		rider: SeekerRiderView | null,
+		distracting: SeekerState | null = null,
+		inCinematic = false
+	): void {
 		const b = this.bones;
 		const flatSpeed = Math.hypot(this.vel.x, this.vel.z);
+		const lookCrab =
+			distracting !== null && distracting.distractLookX !== undefined && distracting.distractLookZ !== undefined;
 
-		// Face where it is going, or its rider when they have stopped
+		// Face where it is going, forward along the trail during the lengthen cinematic (tail tip aimed at growing end),
+		// the crab it is distracting, or its rider when they have stopped
 		let wantYaw = this.yaw;
 		let watching = false;
-		if (flatSpeed > 3.0) {
+		if (inCinematic) {
+			wantYaw = Math.atan2(this.cineDirX, this.cineDirZ);
+			watching = true;
+		} else if (flatSpeed > 3.0) {
 			wantYaw = Math.atan2(this.vel.x, this.vel.z);
+		} else if (lookCrab) {
+			wantYaw = Math.atan2(distracting!.distractLookX! - this.pos.x, distracting!.distractLookZ! - this.pos.z);
+			watching = true;
 		} else if (rider) {
 			wantYaw = Math.atan2(rider.position.x - this.pos.x, rider.position.z - this.pos.z);
 			watching = true;
@@ -524,10 +713,14 @@ class SeekerVisual {
 			);
 		}
 
-		// Head: look at the rider, with a curious tilt while they stand still
+		// Head: look at the distracted crab or the rider, with a curious tilt while hovering still
 		let lookYaw = Math.sin(this.time * 0.8) * 0.3;
 		let lookPitch = 0.05 + 0.35 * this.gloom;
-		if (rider) {
+		if (lookCrab) {
+			_delta.set(distracting!.distractLookX! - this.pos.x, 2.0 - this.pos.y, distracting!.distractLookZ! - this.pos.z);
+			lookYaw = MathUtils.clamp(wrapAngle(Math.atan2(_delta.x, _delta.z) - this.yaw), -0.75, 0.75);
+			lookPitch = MathUtils.clamp(-Math.atan2(_delta.y, Math.hypot(_delta.x, _delta.z) + 2), -0.4, 0.5);
+		} else if (rider) {
 			_delta.copy(rider.position).sub(this.pos);
 			lookYaw = MathUtils.clamp(wrapAngle(Math.atan2(_delta.x, _delta.z) - this.yaw), -0.75, 0.75);
 			lookPitch = MathUtils.clamp(-Math.atan2(_delta.y + 1.5, Math.hypot(_delta.x, _delta.z) + 2), -0.4, 0.5);
@@ -586,6 +779,8 @@ export class SeekerFlock {
 	private readonly visuals: SeekerVisual[] = [];
 	private readonly rings: Mesh[] = [];
 	private readonly ringMats: MeshBasicMaterial[] = [];
+	private readonly energyCircles = new EnergyCirclePool(120);
+	private hiddenPovPlayerId = 0;
 	private time = 0;
 
 	constructor(
@@ -593,6 +788,7 @@ export class SeekerFlock {
 		private readonly getRider: (playerId: number) => SeekerRiderView | null
 	) {
 		this.group.name = 'Seekers';
+		this.group.add(this.energyCircles.mesh);
 		const wingTexture = createWingTexture();
 		const ringGeom = new RingGeometry(SEEKER_BEFRIEND_RADIUS - 0.35, SEEKER_BEFRIEND_RADIUS, 72);
 		ringGeom.rotateX(-Math.PI * 0.5);
@@ -638,16 +834,40 @@ export class SeekerFlock {
 			} else if (events[i].reason === 'lost') {
 				visual.droop();
 				soundFX.playSeekerLost(visual.pos);
+			} else if (events[i].reason === 'distract') {
+				soundFX.playSeekerChirp(visual.pos);
 			}
 		}
 	}
 
 	public clear(): void {
 		this.sync([]);
+		this.energyCircles.clear();
 	}
 
 	public isFollowing(playerId: number): boolean {
 		return playerId > 0 && this.visuals.some((v) => v.state?.ownerId === playerId);
+	}
+
+	/** Copies the world pose of the Seeker following `playerId` into `out`. Returns false if none is active/following. */
+	public getFollowingSeekerPose(playerId: number, out: SeekerCameraPose): boolean {
+		if (!this.group.visible || playerId <= 0) return false;
+		const visual = this.visuals.find((v) => v.state !== null && v.state.ownerId === playerId);
+		if (!visual) return false;
+		visual.fillCameraPose(out);
+		return true;
+	}
+
+	/** Hides only the Seeker following `playerId` (0 = show all) so first-person Seeker POV never clips its own mesh. */
+	public setHiddenPovPlayerId(playerId: number): void {
+		const nextId = playerId > 0 ? playerId : 0;
+		if (nextId === this.hiddenPovPlayerId) return;
+		this.hiddenPovPlayerId = nextId;
+		for (let i = 0; i < this.visuals.length; i++) {
+			const v = this.visuals[i];
+			if (!v.state) continue;
+			v.object.visible = !(this.hiddenPovPlayerId > 0 && v.state.ownerId === this.hiddenPovPlayerId);
+		}
 	}
 
 	public hasFreeSeeker(): boolean {
@@ -688,13 +908,20 @@ export class SeekerFlock {
 	/** Call after the vehicles have moved this frame. */
 	public update(dt: number, viewPlayerId: number, active: boolean): void {
 		this.group.visible = active;
-		if (!active) return;
+		if (!active) {
+			this.energyCircles.clear();
+			return;
+		}
 		this.time += dt;
 		const viewer = this.getRider(viewPlayerId);
 		const wantsRing = viewer !== null && !this.isFollowing(viewPlayerId);
 		for (let i = 0; i < this.visuals.length; i++) {
 			const v = this.visuals[i];
-			v.update(dt, v.state && v.state.ownerId > 0 ? this.getRider(v.state.ownerId) : null);
+			const ownerRider = v.state && v.state.ownerId > 0 ? this.getRider(v.state.ownerId) : null;
+			v.update(dt, ownerRider, this.energyCircles);
+			if (v.state && this.hiddenPovPlayerId > 0 && v.state.ownerId === this.hiddenPovPlayerId) {
+				v.object.visible = false;
+			}
 
 			// Faint circle on the floor: jump inside it to win this Seeker over
 			let opacity = 0;
@@ -707,5 +934,6 @@ export class SeekerFlock {
 			this.rings[i].position.x = v.pos.x;
 			this.rings[i].position.z = v.pos.z;
 		}
+		this.energyCircles.update(dt, (idx) => this.visuals[idx]?.energyEndpoints ?? null);
 	}
 }
