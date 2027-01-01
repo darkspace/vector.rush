@@ -6,9 +6,9 @@
 
 Race through a 3D city, leave a trail of light behind you, and don't hit anyone else's.
 
-### [▶ Play now](https://darkspace.github.io/vector.rush/)
+### [▶ Play online](https://vector-rush-server.web.app/)
 
-No install and no account. You play against up to three CPUs.
+No install and no account. Play online against other people and CPUs, or try the [standalone build](https://darkspace.github.io/vector.rush/) (CPUs only).
 
 ![Vehicles leaving blue and yellow light trails on a speedpad](docs/screenshots/light-trails.jpg)
 
